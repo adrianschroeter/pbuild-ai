@@ -340,7 +340,7 @@ research alone:
   wording) that message tells the AI to stop researching and write the
   spec from what it knows, marking open points with `# TODO` comments.
 
-The budget is 50 rounds; change it with `--max-generate-rounds`
+The budget is 200 rounds; change it with `--max-generate-rounds`
 (0 = unlimited).
 
 ### `--create PROMPT`

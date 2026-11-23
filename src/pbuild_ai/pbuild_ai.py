@@ -1847,7 +1847,7 @@ if __name__ == "__main__":
     parser.add_argument("--debug", "-D", action="store_true", help="Print raw JSON responses from AI")
     parser.add_argument("--max-fix-attempts", type=int, default=10, help="Max fix retry attempts per package (default: 10, 0 = unlimited)")
     parser.add_argument("--max-ai-rounds", type=int, default=30, help="Max AI tool-call rounds per fix attempt (default: 30, 0 = unlimited). Controls how many times the AI can call tools within a single fix cycle.")
-    parser.add_argument("--max-generate-rounds", type=int, default=50, help="Max AI tool-call rounds for --generate/--create (default: 50, 0 = unlimited). From half of them on, the AI is told to stop researching and write the spec file.")
+    parser.add_argument("--max-generate-rounds", type=int, default=200, help="Max AI tool-call rounds for --generate/--create (default: 200, 0 = unlimited). From half of them on, the AI is told to stop researching and write the spec file.")
     parser.add_argument("--auto-deps", nargs='?', const=10, type=int, default=0, help="Auto-create missing dependency packages (depth: %(const)d, 0=unlimited, default: disabled)")
     parser.add_argument("--try-build-first", action="store_true", help="Skip initial AI spec analysis; build first and only use AI if build fails")
     parser.add_argument("--deep-analyze", "-d", action="store_true", help="On build failure, open an interactive shell in the build environment instead of auto-fixing")
