@@ -75,7 +75,7 @@ from pbuild_ai.diff_utils import show_diff
 
 
 class RpmSourceManager:
-    def __init__(self, base_dir, do_clean=False, vm_type=None, vm_memory=None, shell_after_build=False, preset=None, root_dir=None, build_log_path=None, obs_url=None):
+    def __init__(self, base_dir, do_clean=False, vm_type=None, vm_memory=None, shell_after_build=False, preset=None, root_dir=None, build_log_path=None, obs_url=None, flavor=None):
         self.base_dir = Path(base_dir).resolve()
         if not self.base_dir.is_dir():
             raise ValueError(f"Base directory {self.base_dir} does not exist.")
@@ -121,6 +121,7 @@ class RpmSourceManager:
         self.do_clean = do_clean
         self.vm_type = vm_type
         self.vm_memory = vm_memory
+        self.flavor = flavor
         self.shell_after_build = shell_after_build
         self.preset = preset
         self.pbuild_calls = 0
@@ -285,6 +286,8 @@ class RpmSourceManager:
             cmd.extend(["--vm-type", self.vm_type])
         if self.vm_memory:
             cmd.extend(["--vm-memory", self.vm_memory])
+        if self.flavor:
+            cmd.extend(["--buildflavor", self.flavor])
         if self.shell_after_build:
             cmd.append("--shell-after-build")
         print(f"[EXEC] {' '.join(cmd)}")
@@ -445,6 +448,8 @@ class RpmSourceManager:
             cmd.extend(["--vm-type", self.vm_type])
         if self.vm_memory:
             cmd.extend(["--vm-memory", self.vm_memory])
+        if self.flavor:
+            cmd.extend(["--buildflavor", self.flavor])
         if self.shell_after_build:
             cmd.append("--shell-after-build")
         print(f"[EXEC] {' '.join(cmd)}")
@@ -495,6 +500,8 @@ class RpmSourceManager:
             cmd.extend(["--vm-type", self.vm_type])
         if self.vm_memory:
             cmd.extend(["--vm-memory", self.vm_memory])
+        if self.flavor:
+            cmd.extend(["--buildflavor", self.flavor])
 
         collected = ""
         self.deep_exploration = ""
@@ -736,6 +743,11 @@ Summarize the root cause of the {package_name} build failure and what fix is nee
             cmd.extend(["--vm-type", self.vm_type])
         if self.vm_memory:
             cmd.extend(["--vm-memory", self.vm_memory])
+        if self.flavor:
+            # pbuild only accepts --buildflavor together with --single, so the
+            # whole-project build passes without a flavor; the per-package
+            # builds of the fix loop apply it.
+            print(f"[INFO] --flavor '{self.flavor}' does not apply to the full project build, ignoring it there.")
         if self.shell_after_build:
             cmd.append("--shell-after-build")
         print(f"[EXEC] {' '.join(cmd)}")

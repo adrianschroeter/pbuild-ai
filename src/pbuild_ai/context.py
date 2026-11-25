@@ -34,6 +34,7 @@ class PbuildContext:
     preset: Optional[str] = None
     dist: Optional[str] = None
     obs_url: Optional[str] = None
+    flavor: Optional[str] = None  # -M/--flavor, passed as --buildflavor to pbuild
     allow_tool_scripts: bool = False
     deep_analyze: bool = False
     fix_attempts: int = 25

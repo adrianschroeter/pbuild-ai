@@ -122,6 +122,16 @@ an osc checkout's `.osc/_apiurl`. Without a `--dist`/`--preset`,
 `--obs` uses the osc checkout's project/repository (or `tumbleweed` as
 fallback) to complete the `--dist obs://project/repo` argument.
 
+### `-M FLAVOR`, `--flavor FLAVOR`
+
+Build only the defined flavor of the package source. The value is
+passed through as `--buildflavor` to pbuild, which restricts the build
+to that flavor (e.g. for spec files defining several `%flavor` blocks).
+This applies to single-package builds — pbuild builds the package as
+`package:flavor` — and to the per-package fix loop. The initial
+whole-project build in project mode ignores the flavor (pbuild only
+supports flavors together with `--single`) and prints an info line.
+
 ## Package set (project mode)
 
 When your working directory contains a `_manifest` file, it is parsed

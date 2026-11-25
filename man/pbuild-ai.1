@@ -164,6 +164,11 @@ OBS API URL to build against (passed as \fB\-\-obs\fR to pbuild,
 e.g. \fBhttps://api.opensuse.org\fR). Overrides the API URL read from
 an osc checkout's \fI.osc/_apiurl\fR.
 .TP
+.B \-\-flavor, \-M FLAVOR
+Build only the given flavor of the package source (passed as
+\fB\-\-buildflavor\fR to pbuild). Applies to single-package builds
+and the fix loop; the whole-project build ignores the flavor.
+.TP
 .B \-\-allow\-tool\-scripts
 Allow execution of scripts from \fItool-scripts/\fR in the workspace.
 .TP
