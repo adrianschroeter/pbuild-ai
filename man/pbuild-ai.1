@@ -330,7 +330,9 @@ Optional hints file for build order, skip rules, and tool scripts.
 .TP
 .I tool-scripts/
 Optional directory with custom scripts that can be invoked by the AI.
-Requires \fB\-\-allow\-tool\-scripts\fR.
+Requires \fB\-\-allow\-tool\-scripts\fR. Scripts may also live in \fIskills/\fR
+or \fI\&.agents/skills/\fR; \fIrun_tool_script\fR only executes scripts from
+these three directories.
 .SH SECURITY
 pbuild\-ai enforces a defined set of rules that only allow local
 modifications of the package sources. By default, it only calls tools
@@ -341,11 +343,17 @@ The following restrictions apply:
 .IP \(bu 4
 File reads and writes are confined to the workspace directory.
 .IP \(bu 4
+The \fItool-scripts/\fR, \fIskills/\fR and \fI\&.agents/\fR trees are
+user-owned and read-only for the AI; no file tool may create, modify,
+delete or move files there.
+.IP \(bu 4
 Only safe HTTPS URLs are allowed; \fBfile://\fR and private IPs are blocked.
 .IP \(bu 4
 Git push is forbidden; only local operations (clone, add, diff, log, status) are permitted.
 .IP \(bu 4
-\fItool-scripts/\fR execution requires \fB\-\-allow\-tool\-scripts\fR.
+\fItool-scripts/\fR execution requires \fB\-\-allow\-tool\-scripts\fR; scripts
+are only runnable from \fItool-scripts/\fR, \fIskills/\fR or
+\fI\&.agents/skills/\fR, never from elsewhere in the workspace.
 .IP \(bu 4
 Copyright headers in spec files are preserved automatically.
 .SH BUGS

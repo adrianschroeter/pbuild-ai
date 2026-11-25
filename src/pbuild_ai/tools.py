@@ -21,7 +21,32 @@ MAX_ARCHIVE_READ_SIZE = 512 * 1024  # 500 KB
 _ARCHIVE_EXTS = ('.tar.gz', '.tgz', '.tar.bz2', '.tar.xz', '.tar', '.zip')
 
 # Directories searched, in order, when run_tool_script gets a bare script name.
+# Scripts may only be executed from these directories; they hold user-owned
+# content which the AI must never be able to author itself.
 _TOOL_SCRIPT_DIRS = ("tool-scripts", "skills", ".agents/skills")
+
+# Directories the AI may never create, modify, delete or move files in. The
+# whole .agents tree is protected (not only .agents/skills/) so the AI cannot
+# plant scripts for later execution — e.g. writing a helper script into
+# .agents/ and asking the user (or run_tool_script) to run it.
+_PROTECTED_WRITE_DIRS = ("tool-scripts", "skills", ".agents")
+
+
+def _write_blocked_reason(file_path, workspace, action, shown=None):
+    """Return an error message when file_path lies in a protected directory.
+
+    *action* completes the message template, e.g. 'write to' produces
+    'Cannot write to tool-scripts/ directory: <path>'. Returns None when the
+    path may be written."""
+    try:
+        resolved = Path(file_path).resolve(strict=False)
+        for name in _PROTECTED_WRITE_DIRS:
+            if resolved.is_relative_to(Path(workspace) / name):
+                return f"Error: Cannot {action} {name}/ directory: {shown if shown is not None else file_path}"
+    except (ValueError, OSError):
+        pass
+    return None
+
 
 # Scripts the user interactively approved for execution during this process.
 # Grants are per script name, process-scoped and never persisted.
@@ -47,8 +72,10 @@ def _resolve_tool_script(workspace, manager, script_name):
     """Resolve a run_tool_script reference to a path inside the workspace.
 
     Accepts a bare script name (searched under tool-scripts/, skills/ and
-    .agents/skills/) or a workspace-relative path such as
-    '.agents/skills/post-update.sh'. Returns (path, error); path is None when
+    .agents/skills/) or a workspace-relative path inside one of those
+    directories, such as '.agents/skills/post-update.sh'. Paths elsewhere in
+    the workspace are rejected: only user-owned scripts from the known script
+    directories may ever be executed. Returns (path, error); path is None when
     unresolvable, and error is None when nothing exists at all and no script
     directory is present.
     """
@@ -60,6 +87,10 @@ def _resolve_tool_script(workspace, manager, script_name):
         if not manager._is_safe_path(candidate):
             return None, f"Error: Script '{script_name}' is outside the workspace directory."
         if candidate.is_file():
+            if not any(candidate.is_relative_to((workspace / base).resolve(strict=False))
+                       for base in _TOOL_SCRIPT_DIRS):
+                return None, (f"Error: Script '{script_name}' is not executable: scripts can "
+                              "only run from tool-scripts/, skills/ or .agents/skills/.")
             return candidate, None
     for base in _TOOL_SCRIPT_DIRS:
         candidate = (workspace / base / name).resolve(strict=False)
@@ -524,7 +555,7 @@ def build_tools_list(interactive=False):
             "type": "function",
             "function": {
                 "name": "run_tool_script",
-                "description": "Execute a script inside the workspace. Pass either a bare script name (looked up in tool-scripts/, skills/ and .agents/skills/) or a workspace-relative path exactly as written in AGENTS.md, e.g. .agents/skills/post-update.sh.",
+                "description": "Execute a user-owned project script inside the workspace. Pass either a bare script name (looked up in tool-scripts/, skills/ and .agents/skills/) or a workspace-relative path inside one of those directories, exactly as written in AGENTS.md, e.g. .agents/skills/post-update.sh. Scripts are only executable from those three directories; never create your own scripts and try to run them.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -970,15 +1001,10 @@ def execute_tool_calls(tool_calls, manager, workspace_dir, allow_tool_scripts=Fa
             if file_path is None or not manager._is_safe_path(file_path):
                 results.append(f"Error: {tool_input['path']} is outside the workspace directory.")
                 continue
-            try:
-                if file_path.resolve().is_relative_to(workspace / "tool-scripts"):
-                    results.append(f"Error: Cannot write to tool-scripts/ directory: {tool_input['path']}")
-                    continue
-                if file_path.resolve().is_relative_to(workspace / "skills") or file_path.resolve().is_relative_to(workspace / ".agents" / "skills"):
-                    results.append(f"Error: Cannot write to tool-scripts/ or skills/ directory: {tool_input['path']}")
-                    continue
-            except ValueError:
-                pass
+            _blocked = _write_blocked_reason(file_path, workspace, "write to", shown=tool_input['path'])
+            if _blocked:
+                results.append(_blocked)
+                continue
             try:
                 old = manager.read_file_safe(file_path) if file_path.exists() else ""
             except Exception:
@@ -1025,15 +1051,10 @@ def execute_tool_calls(tool_calls, manager, workspace_dir, allow_tool_scripts=Fa
             if file_path is None or not manager._is_safe_path(file_path):
                 results.append(f"Error: {path} is outside the workspace directory.")
                 continue
-            try:
-                if file_path.resolve().is_relative_to(workspace / "tool-scripts"):
-                    results.append(f"Error: Cannot edit files in tool-scripts/ directory: {path}")
-                    continue
-                if file_path.resolve().is_relative_to(workspace / "skills") or file_path.resolve().is_relative_to(workspace / ".agents" / "skills"):
-                    results.append(f"Error: Cannot edit files in tool-scripts/ or skills/ directory: {path}")
-                    continue
-            except ValueError:
-                pass
+            _blocked = _write_blocked_reason(file_path, workspace, "edit files in", shown=path)
+            if _blocked:
+                results.append(_blocked)
+                continue
             if not file_path.exists():
                 results.append(f"Error: File not found: {path}")
                 continue
@@ -1086,15 +1107,10 @@ def execute_tool_calls(tool_calls, manager, workspace_dir, allow_tool_scripts=Fa
             if file_path is None or not manager._is_safe_path(file_path):
                 results.append(f"Error: {path} is outside the workspace directory.")
                 continue
-            try:
-                if file_path.resolve().is_relative_to(workspace / "tool-scripts"):
-                    results.append(f"Error: Cannot patch files in tool-scripts/ directory: {path}")
-                    continue
-                if file_path.resolve().is_relative_to(workspace / "skills") or file_path.resolve().is_relative_to(workspace / ".agents" / "skills"):
-                    results.append(f"Error: Cannot patch files in tool-scripts/ or skills/ directory: {path}")
-                    continue
-            except ValueError:
-                pass
+            _blocked = _write_blocked_reason(file_path, workspace, "patch files in", shown=path)
+            if _blocked:
+                results.append(_blocked)
+                continue
             if not file_path.exists():
                 results.append(f"Error: File not found: {path}")
                 continue
@@ -1370,17 +1386,10 @@ def execute_tool_calls(tool_calls, manager, workspace_dir, allow_tool_scripts=Fa
             if file_path is None or not manager._is_safe_path(file_path):
                 results.append(f"Error: {filename} is outside the workspace directory.")
                 continue
-            try:
-                if file_path.resolve().is_relative_to(workspace / "tool-scripts"):
-                    results.append(f"Error: Cannot download to tool-scripts/ directory: {filename}")
-                    continue
-                if file_path.resolve().is_relative_to(workspace / "skills") or file_path.resolve().is_relative_to(workspace / ".agents" / "skills"):
-                    results.append(f"Error: Cannot download to tool-scripts/ or skills/ directory: {filename}")
-                    continue
-            except ValueError:
-                pass
-            except ValueError:
-                pass
+            _blocked = _write_blocked_reason(file_path, workspace, "download to", shown=filename)
+            if _blocked:
+                results.append(_blocked)
+                continue
             try:
                 if file_path.exists():
                     size = file_path.stat().st_size
@@ -1592,12 +1601,10 @@ def execute_tool_calls(tool_calls, manager, workspace_dir, allow_tool_scripts=Fa
             if file_path is None or not manager._is_safe_path(file_path):
                 results.append(f"Error: {path} is outside the workspace directory.")
                 continue
-            try:
-                if file_path.resolve().is_relative_to(workspace / "tool-scripts"):
-                    results.append(f"Error: Cannot remove files from tool-scripts/ directory: {path}")
-                    continue
-            except ValueError:
-                pass
+            _blocked = _write_blocked_reason(file_path, workspace, "remove files from", shown=path)
+            if _blocked:
+                results.append(_blocked)
+                continue
             if not file_path.exists():
                 results.append(f"Error: File not found: {path}")
                 continue
@@ -1627,18 +1634,14 @@ def execute_tool_calls(tool_calls, manager, workspace_dir, allow_tool_scripts=Fa
             if dst_path is None or not manager._is_safe_path(dst_path):
                 results.append(f"Error: {destination} is outside the workspace directory.")
                 continue
-            try:
-                if src_path.resolve().is_relative_to(workspace / "tool-scripts"):
-                    results.append(f"Error: Cannot rename files in tool-scripts/ directory: {source}")
-                    continue
-            except ValueError:
-                pass
-            try:
-                if dst_path.resolve().is_relative_to(workspace / "tool-scripts"):
-                    results.append(f"Error: Cannot rename files into tool-scripts/ directory: {destination}")
-                    continue
-            except ValueError:
-                pass
+            _blocked = _write_blocked_reason(src_path, workspace, "rename files in", shown=source)
+            if _blocked:
+                results.append(_blocked)
+                continue
+            _blocked = _write_blocked_reason(dst_path, workspace, "rename files into", shown=destination)
+            if _blocked:
+                results.append(_blocked)
+                continue
             if not src_path.exists():
                 results.append(f"Error: Source not found: {source}")
                 continue

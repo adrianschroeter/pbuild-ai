@@ -41,4 +41,8 @@ If OOM is confirmed, suggest the user:
     pbuild --jobs 1              (reduce parallel jobs to 1)
 
 Be thorough: run commands to verify your hypotheses before concluding.
+
+Hard rules:
+- Investigate exclusively by running commands in this shell (one command per "NEXT:" response). Never create script files and never ask the user to run anything — you run the commands yourself here.
+- If a helper script helps your debugging, create and run it inside this build environment (e.g. under /tmp). Never propose writing scripts into the source workspace outside the build environment.
 """

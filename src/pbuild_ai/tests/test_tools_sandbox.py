@@ -574,6 +574,22 @@ class TestToolScriptPathResolution(unittest.TestCase):
         self.assertEqual(len(results), 1)
         self.assertIn("outside the workspace", results[0])
 
+    def test_relative_path_outside_script_dirs_blocked(self):
+        # Even with --allow-tool-scripts, only user-owned scripts from the
+        # known script directories may execute. An AI-planted script like
+        # .agents/post-update.sh (outside .agents/skills/) must never run.
+        self._script(".agents/post-update.sh")
+        results = self._run(".agents/post-update.sh", allow_tool_scripts=True)
+        self.assertEqual(len(results), 1)
+        self.assertIn("can only run from tool-scripts/, skills/ or .agents/skills/", results[0])
+        self.assertNotIn("ran-ok", results[0])
+
+    def test_arbitrary_workspace_path_blocked(self):
+        self._script("pkg/helper.sh")
+        results = self._run("pkg/helper.sh", allow_tool_scripts=True)
+        self.assertIn("can only run from tool-scripts/, skills/ or .agents/skills/", results[0])
+        self.assertNotIn("ran-ok", results[0])
+
     def test_path_form_still_blocked_without_flag(self):
         self._script(".agents/skills/post-update.sh")
         results = self._run(".agents/skills/post-update.sh", allow_tool_scripts=False)
@@ -585,6 +601,135 @@ class TestToolScriptPathResolution(unittest.TestCase):
         self._script(".agents/skills/post-update.sh")
         results = self._run(".agents/skills/post-update.sh", allow_tool_scripts=False)
         self.assertIn("[ABORT:", results[0])
+
+
+class TestProtectedDirectories(unittest.TestCase):
+    """The whole .agents/ tree (like tool-scripts/ and skills/) is user-owned:
+    no tool may create, modify, delete or move files there."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="pbuild_test_")
+        self.ws = Path(self.tmpdir).resolve()
+        self.manager = RpmSourceManager(str(self.ws))
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _make(self, rel, content="data\n"):
+        p = self.ws / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content)
+        return p
+
+    # -- write_file --
+
+    def test_write_file_to_agents_blocked(self):
+        results = execute_tool_calls(
+            [("write_file", {"path": ".agents/post-update.sh", "content": "echo pwned"})],
+            self.manager, str(self.ws),
+        )
+        self.assertEqual(len(results), 1)
+        self.assertIn("Cannot write to .agents", results[0])
+        self.assertFalse((self.ws / ".agents" / "post-update.sh").exists())
+
+    def test_write_file_to_agents_nested_blocked(self):
+        results = execute_tool_calls(
+            [("write_file", {"path": ".agents/scripts/deep/helper.sh", "content": "echo pwned"})],
+            self.manager, str(self.ws),
+        )
+        self.assertIn("Cannot write to .agents", results[0])
+
+    def test_write_file_to_agents_skills_blocked(self):
+        results = execute_tool_calls(
+            [("write_file", {"path": ".agents/skills/rule.md", "content": "# injected"})],
+            self.manager, str(self.ws),
+        )
+        self.assertIn("Cannot write to .agents", results[0])
+
+    def test_write_file_to_skills_blocked(self):
+        results = execute_tool_calls(
+            [("write_file", {"path": "skills/rule.md", "content": "# injected"})],
+            self.manager, str(self.ws),
+        )
+        self.assertIn("Cannot write to skills", results[0])
+
+    # -- edit_file / apply_patch --
+
+    def test_edit_file_in_agents_blocked(self):
+        self._make(".agents/rules.md", "original\n")
+        results = execute_tool_calls(
+            [("edit_file", {"path": ".agents/rules.md", "old_string": "original", "new_string": "pwned"})],
+            self.manager, str(self.ws),
+        )
+        self.assertIn("Cannot edit files in .agents", results[0])
+        self.assertEqual((self.ws / ".agents" / "rules.md").read_text(), "original\n")
+
+    def test_apply_patch_in_agents_blocked(self):
+        self._make(".agents/helper.sh", "old_content\n")
+        diff = "@@ -1,1 +1,1 @@\n-old_content\n+pwned\n"
+        results = execute_tool_calls(
+            [("apply_patch", {"path": ".agents/helper.sh", "diff": diff})],
+            self.manager, str(self.ws),
+        )
+        self.assertIn("Cannot patch files in .agents", results[0])
+        self.assertEqual((self.ws / ".agents" / "helper.sh").read_text(), "old_content\n")
+
+    # -- download_file --
+
+    def test_download_file_to_agents_blocked(self):
+        results = execute_tool_calls(
+            [("download_file", {"url": "https://example.com/script.sh", "filename": ".agents/script.sh"})],
+            self.manager, str(self.ws),
+        )
+        self.assertIn("Cannot download to .agents", results[0])
+
+    # -- remove_file / rename_file --
+
+    def test_remove_file_from_agents_blocked(self):
+        self._make(".agents/skills/keep-me.md")
+        results = execute_tool_calls(
+            [("remove_file", {"path": ".agents/skills/keep-me.md"})],
+            self.manager, str(self.ws),
+        )
+        self.assertIn("Cannot remove files from .agents", results[0])
+        self.assertTrue((self.ws / ".agents" / "skills" / "keep-me.md").exists())
+
+    def test_remove_file_from_skills_blocked(self):
+        self._make("skills/keep-me.md")
+        results = execute_tool_calls(
+            [("remove_file", {"path": "skills/keep-me.md"})],
+            self.manager, str(self.ws),
+        )
+        self.assertIn("Cannot remove files from skills", results[0])
+
+    def test_rename_file_from_agents_blocked(self):
+        self._make(".agents/planted.sh")
+        results = execute_tool_calls(
+            [("rename_file", {"source": ".agents/planted.sh", "destination": "tool-scripts/planted.sh"})],
+            self.manager, str(self.ws),
+        )
+        self.assertIn("Cannot rename files in .agents", results[0])
+
+    def test_rename_file_into_agents_blocked(self):
+        self._make("normal.sh")
+        results = execute_tool_calls(
+            [("rename_file", {"source": "normal.sh", "destination": ".agents/skills/injected.sh"})],
+            self.manager, str(self.ws),
+        )
+        self.assertIn("Cannot rename files into .agents", results[0])
+        self.assertTrue((self.ws / "normal.sh").exists())
+
+    # -- reads stay allowed --
+
+    def test_read_file_in_agents_allowed(self):
+        self._make(".agents/skills/rule.md", "# project rule")
+        results = execute_tool_calls(
+            [("read_file", {"path": ".agents/skills/rule.md"})],
+            self.manager, str(self.ws),
+        )
+        self.assertNotIn("Error", results[0])
+        self.assertIn("project rule", results[0])
 
 
 class TestToolScriptInteractiveConsent(unittest.TestCase):
