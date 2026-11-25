@@ -79,6 +79,8 @@ class PbuildContext:
     default_spec_prompt: str = "Check this RPM Spec-file for errors or missing best practices. Keep it brief:"
     default_error_prompt: str = (
         "The RPM build failed. Analyze the log and explain the error precisely. "
+        "Focus only on the root cause of this failure — do not propose unrelated "
+        "improvements or extra changes. "
         "Describe the fix needed — do NOT include the full spec file in your response, "
         "only describe what lines need to change. If you are unsure about the root cause "
         "and need to investigate interactively inside the build environment, include "

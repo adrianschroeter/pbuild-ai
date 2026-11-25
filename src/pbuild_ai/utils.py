@@ -7,6 +7,35 @@ from pathlib import Path
 ABORT_RE = re.compile(r'\[ABORT:\s*([^\]\n]*)\]')
 
 
+def task_focus_block(task):
+    """Prompt block pinning the AI to one concrete task.
+
+    Used whenever the user supplies a task (--prompt with --fix, --modify):
+    without it the model treats the run as a chance to audit the whole
+    package instead of doing the requested job."""
+    return (f"--- Task Focus ---\n"
+            f"Your task is exactly: {task}\n"
+            f"Do this task and nothing else. Do NOT scan for, improve, or fix unrelated\n"
+            f"problems (style, best practices, hypothetical issues). Changes are only\n"
+            f"in scope when the task or the concrete build failure requires them.\n"
+            f"If you notice an unrelated issue, leave it untouched and mention it in\n"
+            f"at most one sentence.\n"
+            f"--- End Task Focus ---")
+
+
+def task_spec_review_prompt(task):
+    """Initial-review instruction for --fix --prompt: work the task, no audit.
+
+    Replaces the generic best-practice spec review prompt when the user gave
+    a concrete task, so the auto-applied initial analysis implements exactly
+    that task."""
+    return (f"The user has a concrete task for this package:\n{task}\n\n"
+            f"Analyze the spec file and describe exactly the changes needed to "
+            f"accomplish this task. Do NOT review the spec for unrelated issues, "
+            f"potential problems, or general best-practice improvements — those are "
+            f"out of scope.")
+
+
 def ranges_covered(ranges, start, end):
     for rs, rend in ranges:
         if rs <= start and (rend is None or (end is not None and rend >= end)):

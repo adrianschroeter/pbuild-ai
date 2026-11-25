@@ -71,7 +71,7 @@ from pbuild_ai.network import is_safe_url
 from pbuild_ai.service_file import sync_service_version
 from pbuild_ai.release_notes import archive_release_notes
 from pbuild_ai.source_fetch import add_archive_name, expand_spec_macros, fetch_missing_source
-from pbuild_ai.utils import ABORT_RE
+from pbuild_ai.utils import ABORT_RE, task_focus_block, task_spec_review_prompt
 from pbuild_ai.skills.changelog_skill import (
     CHANGELOG_PROMPT, has_changelog_version, write_changelog_entry,
     NEW_PACKAGE_DESCRIPTION_PROMPT,
@@ -2482,7 +2482,7 @@ if __name__ == "__main__":
                     print(f"[FIX] Loaded saved context from {_ctx_file.name}")
                     messages = _saved.get("messages") or _saved.get("fix_messages", [])
                     if PROMPT_HINT:
-                        messages.append({"role": "user", "content": f"--- User Hint ---\n{PROMPT_HINT}"})
+                        messages.append({"role": "user", "content": task_focus_block(PROMPT_HINT)})
                 else:
                     print(f"[FIX] Stale context (for {_saved.get('spec_path')}), discarding.")
                     _ctx_file.unlink()
@@ -2685,7 +2685,7 @@ if __name__ == "__main__":
             spec_content = manager.read_file_safe(spec)
             fix_context = full_context or 'No AGENTS.md'
             if PROMPT_HINT:
-                fix_context = f"{fix_context}\n\n--- User Hint (prefer this over generic analysis) ---\n{PROMPT_HINT}"
+                fix_context = f"{fix_context}\n\n{task_focus_block(PROMPT_HINT)}"
             if messages is None:
                 messages = [
                     {"role": "system", "content": f"""You are an RPM packager assistant. Fix build failures by using tools.
@@ -2695,7 +2695,7 @@ When you need to inspect source files, use read_file_from_archive with the local
 Prefer edit_file for targeted changes — it replaces only the matching text and preserves all other lines. IMPORTANT: include enough surrounding lines so old_string matches ONLY ONE location.
 IMPORTANT: write_file writes the ENTIRE file. You must include ALL lines.
 PRESERVE EVERY LINE YOU ARE NOT CHANGING VERBATIM — do not add, remove, or modify anything beyond the specific fix.
-Keep in mind that your changes need to be reviewed. So keep changes minimal unless stated otherwise.
+Keep in mind that your changes need to be reviewed. So keep changes minimal unless stated otherwise: change only what the user's task (when given) or the concrete build failure requires — never unrelated potential issues.
 Make all necessary changes now, then stop.
 Make only ONE edit to each file. Do NOT rewrite or re-edit a file you have already modified in this session. Plan your change carefully, apply it once, then stop.
 Note: only the last 2 tool-calling rounds are kept in context — older messages are pruned each round. Do not rely on history beyond the most recent exchange. If you need information you provided earlier, include it again in your current output.
@@ -2735,7 +2735,7 @@ When you need to inspect source files, use read_file_from_archive with the local
 Prefer edit_file for targeted changes — it replaces only the matching text and preserves all other lines. IMPORTANT: include enough surrounding lines so old_string matches ONLY ONE location.
 IMPORTANT: write_file writes the ENTIRE file. You must include ALL lines.
 PRESERVE EVERY LINE YOU ARE NOT CHANGING VERBATIM — do not add, remove, or modify anything beyond the specific fix.
-Keep in mind that your changes need to be reviewed. So keep changes minimal unless stated otherwise.
+Keep in mind that your changes need to be reviewed. So keep changes minimal unless stated otherwise: change only what the user's task (when given) or the concrete build failure requires — never unrelated potential issues.
 Make all necessary changes now, then stop.
 Make only ONE edit to each file. Do NOT rewrite or re-edit a file you have already modified in this session. Plan your change carefully, apply it once, then stop.
 Note: only the last 2 tool-calling rounds are kept in context — older messages are pruned each round. Do not rely on history beyond the most recent exchange. If you need information you provided earlier, include it again in your current output.
@@ -3071,7 +3071,7 @@ Apply this exact fix. Your output must be ONLY the complete raw spec file conten
                 local_fc = base_fc
 
             if PROMPT_HINT:
-                local_fc = f"{local_fc}\n\n--- User Hint (prefer this over generic analysis) ---\n{PROMPT_HINT}"
+                local_fc = f"{local_fc}\n\n{task_focus_block(PROMPT_HINT)}"
 
             # Enrich error_prompt with gitexplorer API results
             if all_out:
@@ -4222,7 +4222,12 @@ Apply this exact fix. Your output must be ONLY the complete raw spec file conten
                                     print(f"[FIX] Loaded saved context from {_pai_ctx.name} for initial analysis")
                             except Exception:
                                 pass
-                        if PROMPT_HINT:
+                        if PROMPT_HINT and FIX_MODE:
+                            # A concrete user task replaces the generic best-practice
+                            # review: the auto-applied initial analysis must implement
+                            # exactly the task, not audit the package.
+                            spec_prompt = task_spec_review_prompt(PROMPT_HINT)
+                        elif PROMPT_HINT:
                             analysis_context = f"{analysis_context}\n\n--- User Hint ---\n{PROMPT_HINT}"
                         _tok = ai.count_tokens(spec_prompt + "\n\nHere is the context:\n" + _spec_content + (f"\n\n--- AGENTS.md ---\n{analysis_context}" if analysis_context else ""))
                         print(f"[AI] Analyzing Spec-file: {spec.name}... ({_tok//1024}k/{ai.max_tokens//1024}k tok)")

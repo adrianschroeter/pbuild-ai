@@ -29,7 +29,7 @@ from pbuild_ai.llm_client import chat_completion, prune_messages, _wants_streami
 from pbuild_ai.spinner import Spinner, AI_COLOR
 from pbuild_ai.tools import (execute_tool_calls, format_tool_display, resolve_path,
                              MODIFICATION_TOOLS, ask_tool_selection, instruction_messages)
-from pbuild_ai.utils import ReadCoverageTracker, truncate_tool_result
+from pbuild_ai.utils import ReadCoverageTracker, truncate_tool_result, task_focus_block
 
 
 def _expand_url_macros(url, spec_content):
@@ -150,12 +150,14 @@ def run_modify_mode(ctx):
             spec_prompt = ctx.default_spec_prompt
         print(f"\n[MODIFY] Sending {spec.name} sources to {ctx.ai.model}...")
         spec_content = ctx.manager.read_file_safe(spec)
-        hint = f"\n\n--- User Hint (prefer this over generic analysis) ---\n{ctx.prompt_hint}" if ctx.prompt_hint else ""
+        hint = f"\n\n--- Additional User Hint (also in scope) ---\n{ctx.prompt_hint}" if ctx.prompt_hint else ""
         system_content = f"""You are an RPM packager assistant. The user wants you to modify a spec file based on their request.
 
 The spec file content is ALREADY provided below in the user message. Do NOT call read_file for it before your first change — the content is right here. Your own successful edits change the file; if an edit_file or apply_patch call on it fails because the text does not match, call read_file on it once to get the current content before trying again.
 
 The user's request is also in the user message below.
+
+{task_focus_block(ctx.modify_prompt)}
 
 To make changes, prefer edit_file for small targeted changes — it replaces only the matching text and preserves all other lines. IMPORTANT: when using edit_file, include enough surrounding lines (full target line + 1-2 lines before/after) so old_string matches EXACTLY ONE location. For multiple changes to the same file, prefer apply_patch — it accepts a unified diff and applies all hunks in a single tool call, avoiding multiple round trips. Use write_file only for large rewrites or new files. IMPORTANT: write_file writes the ENTIRE file — you must include ALL lines. PRESERVE EVERY LINE YOU ARE NOT CHANGING VERBATIM; do not add, remove, or modify anything beyond the specific change. Keep in mind that your changes need to be reviewed. So keep changes minimal unless stated otherwise. If you are unsure or need to choose between options, ask the user by responding with your question — you will get their answer in the next round.
 Note: only the last 2 tool-calling rounds are kept in context — older messages are pruned each round. Do not rely on history beyond the most recent exchange. If you need information you provided earlier, include it again in your current output.
