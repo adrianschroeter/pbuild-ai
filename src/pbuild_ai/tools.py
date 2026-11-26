@@ -439,7 +439,7 @@ def build_tools_list(interactive=False):
             "type": "function",
             "function": {
                 "name": "grep",
-                "description": "Search text inside files in the workspace: one file or a whole directory tree (hidden directories, binary files and files above 1 MB are skipped). Tar and zip archives in the workspace, including the source tarball, are searched member by member; those hits are labelled 'archive.tar.gz!member/path:lineno:' and can be opened with read_file_from_archive. The pattern is a literal string by default; set regex=true to interpret it as a Python regular expression. Use this to scan sources, specs and tarballs instead of reading every file.",
+                "description": "Search text inside files in the workspace: one file or a whole directory tree (directory scans skip hidden directories and files above 1 MB; a file given directly as path= is searched regardless of size, binary files always skipped). Tar and zip archives in the workspace, including the source tarball, are searched member by member; those hits are labelled 'archive.tar.gz!member/path:lineno:' and can be opened with read_file_from_archive. The pattern is a literal string by default; set regex=true to interpret it as a Python regular expression. Use this to scan sources, specs and tarballs instead of reading every file.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -941,6 +941,9 @@ def _grep_documents(search_path, include, workspace, stats):
     the members of tar/zip archives — the source tarball included — labelled
     'archive.tar.gz!member/path' so a hit can be re-read via
     read_file_from_archive. `include` filters file names and member names.
+    Plain files above _SNAPSHOT_MAX_SIZE are skipped unless search_path IS
+    that one file (an explicitly targeted big file, e.g. a staged
+    --from-log copy, stays greppable within the byte budget).
     `stats` tracks scanned documents/bytes and flags truncation (file count
     and byte budget)."""
     for f in _grep_target_files(search_path, workspace):
@@ -968,7 +971,12 @@ def _grep_documents(search_path, include, workspace, stats):
                             or fnmatch.fnmatch(str(rel), include)):
             continue
         if size > _SNAPSHOT_MAX_SIZE:
-            continue
+            # Tree scans skip files above 1 MB; a file the caller explicitly
+            # pointed path= at is searched regardless of size (within the
+            # total scan budget) — e.g. a multi-megabyte staged --from-log
+            # copy must stay greppable.
+            if not search_path.is_file() or size > _GREP_TOTAL_SCAN_BYTES:
+                continue
         if stats["docs"] >= _GREP_MAX_FILES or stats["bytes"] >= _GREP_TOTAL_SCAN_BYTES:
             stats["truncated"] = True
             return

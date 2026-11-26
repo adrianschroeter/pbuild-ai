@@ -351,6 +351,62 @@ def _extract_error_context(text, context_lines=3, max_errors=30):
 
 _TOOL_CALL_RE = re.compile(r'^\s*\{\s*"[a-zA-Z]+"\s*:\s*"[^"]*"\s*\}\s*$')
 
+# Largest build-log text embedded verbatim into an AI prompt; bigger logs are
+# reduced to an excerpt (see _prepare_external_log_context).
+_MAX_EMBED_LOG_CHARS = 60000
+
+# Copy of a --from-log file staged inside the workspace so the AI can reach the
+# full log with read_file/grep. Dot-prefixed with a .log suffix: the change
+# diff filters .log files and project-mode migration leaves dot-files alone.
+_STAGED_LOG_NAME = ".pai.from-log.log"
+
+
+def _prepare_external_log_context(log, workspace_dir=None, max_chars=_MAX_EMBED_LOG_CHARS):
+    """Make an externally provided build log (--from-log) prompt-safe.
+
+    OBS build logs can be many megabytes; embedding one whole makes the API
+    reject the request ("prompt exceeds the ... context"). Always stage a
+    copy of the full log in the workspace so the AI can search it with grep
+    and read any part with read_file (offset/limit). A log larger than
+    max_chars is reduced to an excerpt: the pointer to the staged full copy
+    first (so it survives the fix round's error_context[:6000] trim), then
+    the extracted error lines plus the log head and tail.
+    Returns (context_text, staged_file_name_or_None)."""
+    workspace_dir = Path(workspace_dir or WORKSPACE_DIR)
+    staged = None
+    try:
+        (workspace_dir / _STAGED_LOG_NAME).write_text(log, encoding="utf-8", errors="replace")
+        staged = _STAGED_LOG_NAME
+    except OSError as exc:
+        print(f"[DIAG] Could not stage a copy of the full log ({exc}); "
+              "it will not be searchable with the file tools.")
+    if len(log) <= max_chars:
+        return log, staged
+    if staged:
+        pointer = (f"--- FULL LOG --- The failure log ({len(log)} bytes) was truncated to this "
+                   f"excerpt for the prompt. The complete log is the workspace file {staged}: "
+                   f"search it with grep (path '{staged}', e.g. pattern \"error\") and read any "
+                   f"part with read_file (offset/limit in characters). --- END FULL LOG POINTER ---")
+    else:
+        pointer = (f"--- FULL LOG --- The failure log ({len(log)} bytes) was truncated to this "
+                   f"excerpt for the prompt and could not be staged; only this excerpt is "
+                   f"available. --- END FULL LOG POINTER ---")
+    err_ctx = _extract_error_context(log)
+    budget = max(max_chars - len(pointer) - len(err_ctx) - 200, 8000)
+    head = log[:budget // 3]
+    tail = log[-(budget - len(head)):]
+    omitted = len(log) - len(head) - len(tail)
+    parts = [pointer]
+    if err_ctx:
+        parts.append(err_ctx)
+    parts.append("--- Log head ---")
+    parts.append(head)
+    parts.append(f"... ({omitted} bytes omitted"
+                 + (f" — see {staged}" if staged else "") + ") ...")
+    parts.append("--- Log tail ---")
+    parts.append(tail)
+    return "\n".join(parts), staged
+
 
 def _sanitize_analysis_context(text: str) -> str:
     """Remove tool-call artifacts from build output before feeding to analysis,
@@ -1856,7 +1912,7 @@ if __name__ == "__main__":
     parser.add_argument("--root", default=None, help="Root directory for pbuild (passed as --root to pbuild)")
     parser.add_argument("--show-buildlog", "-L", action="store_true", help="Show the pbuild build log output")
     parser.add_argument("--build-log", default=None, help="Write the full pbuild build log to this file")
-    parser.add_argument("--from-log", default=None, metavar="FILE", help="With --fix: skip the initial build and take the build failure from this existing log file (e.g. a saved --build-log or an OBS build log); the fix loop's verification builds still run")
+    parser.add_argument("--from-log", default=None, metavar="FILE", help="With --fix: skip the initial build and take the build failure from this existing log file (e.g. a saved --build-log or an OBS build log); the fix loop's verification builds still run. Oversized logs are excerpted for the AI (errors + head + tail) and the full log is staged in the workspace as .pai.from-log.log for its grep/read_file tools")
     parser.add_argument("--shell-after-build", action="store_true", help="Open a shell in the build environment on failure for debugging")
     parser.add_argument("--vm-type", default=None, help="VM type for pbuild (e.g., kvm, qemu)")
     parser.add_argument("--vm-memory", default=None, help="VM memory for pbuild (e.g., 4096)")
@@ -2584,7 +2640,11 @@ if __name__ == "__main__":
                 # no-local-log heuristics below do not apply to it.
                 print("[DIAG] Analyzing the failure description from --from-log "
                       "(local build logs are ignored).")
-                error_context = current_build_out
+                error_context, _staged_log = _prepare_external_log_context(current_build_out)
+                if _staged_log and error_context != current_build_out:
+                    print(f"[DIAG] Log too large to embed — the AI gets an excerpt; the full "
+                          f"{len(current_build_out)} bytes are staged as {_staged_log} "
+                          f"(greppable with the file tools).")
             elif "unresolvable" in build_out_lower or "nothing provides" in build_out_lower:
                 print("[DIAG] Missing build dependencies detected.")
                 error_context = current_build_out

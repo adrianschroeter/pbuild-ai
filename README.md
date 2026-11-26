@@ -247,7 +247,11 @@ on it. The loop still verifies each applied change with a real test build;
 such a build only counts as successful when it actually reached the build
 phase — pbuild exiting 0 with an empty result directory is reported as a
 failure. Requires `--fix`; cannot be combined with `--update` or
-`--update-only`.
+`--update-only`. Oversized logs are not embedded into the AI prompt whole
+(that would exceed the model's context window): the AI initially gets the
+extracted error lines plus the head and tail of the log, while the full
+log is staged in the workspace as `.pai.from-log.log` so the AI can keep
+searching it with `grep` and read any part with `read_file`.
 
 ### `--fix --prompt PROMPT`
 

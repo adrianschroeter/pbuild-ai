@@ -62,6 +62,17 @@ on each attempt. pbuild calculates which packages need rebuilding and only
 rebuilds changed and depending ones. When a package fails, only that one
 is fixed, then the set is built again to verify.
 .TP
+.B \-\-from\-log FILE
+With \fB\-\-fix\fR: skip the initial test build and take the build failure
+from this existing log file (e.g. output saved with \fB\-\-build\-log\fR,
+a build log from another machine, or an OBS build log); the fix loop's
+verification builds still run. Requires \fB\-\-fix\fR; cannot be combined
+with \fB\-\-update\fR or \fB\-\-update\-only\fR. Oversized logs are not
+embedded into the AI prompt whole: the AI gets the error lines plus the
+head and tail, and the complete log is staged in the workspace as
+\fI\&.pai.from\-log.log\fR so it stays searchable with \fIgrep\fR and
+readable with \fIread_file\fR.
+.TP
 .B \-\-analyze, \-a
 Analyze spec files and exit. No build is performed. This is the default
 behavior when no other option is given.

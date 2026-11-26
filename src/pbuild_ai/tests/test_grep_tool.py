@@ -4,6 +4,7 @@ binary/hidden skipping and caps."""
 
 import io
 import os
+import shutil
 import sys
 import tarfile
 import tempfile
@@ -302,6 +303,37 @@ class TestGrepArchives(unittest.TestCase):
         _add_tar(secret, [("s/keys", b"password: topsecret-value\n")])
         (Path(self.ws) / "link.tar.gz").symlink_to(secret)
         out = self._grep({"pattern": "topsecret-value"})
+        self.assertTrue(out.startswith("No matches"))
+
+
+class TestGrepLargeFiles(unittest.TestCase):
+    """Plain files above the 1 MB tree-scan limit: still skipped in whole-tree
+    searches, but searchable when path= points at them directly — required
+    for a staged multi-megabyte --from-log copy."""
+
+    MARKER = "error: ninja died near the very end"
+
+    def setUp(self):
+        self.ws = tempfile.mkdtemp(prefix="pai_grep_big_")
+        big = Path(self.ws) / ".pai.from-log.log"
+        big.write_text("filler build chatter line\n" * 100_000 + self.MARKER + "\n",
+                       encoding="utf-8")
+        self.assertGreater(big.stat().st_size, 1024 * 1024)
+
+    def tearDown(self):
+        shutil.rmtree(self.ws, ignore_errors=True)
+
+    def _grep(self, tool_input):
+        out = execute_tool_calls([("grep", tool_input)], MagicMock(), self.ws)
+        return out[0]
+
+    def test_explicit_single_file_above_limit_is_searched(self):
+        out = self._grep({"pattern": "ninja died", "path": ".pai.from-log.log"})
+        self.assertIn(".pai.from-log.log:", out)
+        self.assertIn(self.MARKER, out)
+
+    def test_tree_scan_still_skips_large_files(self):
+        out = self._grep({"pattern": "ninja died", "path": "."})
         self.assertTrue(out.startswith("No matches"))
 
 
