@@ -569,6 +569,25 @@ class TestToolScriptPathResolution(unittest.TestCase):
         results = self._run("post-update.sh", allow_tool_scripts=True)
         self.assertIn("ran-ok", results[0])
 
+    def test_underscore_agents_skills_relative_path_resolves(self):
+        self._script("_agents/skills/post-update.sh")
+        results = self._run("_agents/skills/post-update.sh", allow_tool_scripts=True)
+        self.assertEqual(len(results), 1)
+        self.assertNotIn("Error", results[0])
+        self.assertIn("ran-ok", results[0])
+
+    def test_bare_name_found_in_underscore_agents_skills(self):
+        self._script("_agents/skills/post-update.sh")
+        results = self._run("post-update.sh", allow_tool_scripts=True)
+        self.assertIn("ran-ok", results[0])
+
+    def test_underscore_agents_skills_blocked_without_flag(self):
+        self._script("_agents/skills/post-update.sh")
+        results = self._run("_agents/skills/post-update.sh", allow_tool_scripts=False)
+        self.assertEqual(len(results), 1)
+        self.assertIn("BLOCKED", results[0])
+        self.assertIn("--allow-tool-scripts", results[0])
+
     def test_relative_escape_outside_workspace_blocked(self):
         results = self._run("../evil.sh", allow_tool_scripts=True)
         self.assertEqual(len(results), 1)
@@ -581,13 +600,13 @@ class TestToolScriptPathResolution(unittest.TestCase):
         self._script(".agents/post-update.sh")
         results = self._run(".agents/post-update.sh", allow_tool_scripts=True)
         self.assertEqual(len(results), 1)
-        self.assertIn("can only run from tool-scripts/, skills/ or .agents/skills/", results[0])
+        self.assertIn("can only run from tool-scripts/, skills/, .agents/skills/ or _agents/skills/", results[0])
         self.assertNotIn("ran-ok", results[0])
 
     def test_arbitrary_workspace_path_blocked(self):
         self._script("pkg/helper.sh")
         results = self._run("pkg/helper.sh", allow_tool_scripts=True)
-        self.assertIn("can only run from tool-scripts/, skills/ or .agents/skills/", results[0])
+        self.assertIn("can only run from tool-scripts/, skills/, .agents/skills/ or _agents/skills/", results[0])
         self.assertNotIn("ran-ok", results[0])
 
     def test_path_form_still_blocked_without_flag(self):
@@ -646,6 +665,15 @@ class TestProtectedDirectories(unittest.TestCase):
             self.manager, str(self.ws),
         )
         self.assertIn("Cannot write to .agents", results[0])
+
+    def test_write_file_to_underscore_agents_blocked(self):
+        results = execute_tool_calls(
+            [("write_file", {"path": "_agents/skills/rule.md", "content": "# injected"})],
+            self.manager, str(self.ws),
+        )
+        self.assertEqual(len(results), 1)
+        self.assertIn("Cannot write to _agents", results[0])
+        self.assertFalse((self.ws / "_agents" / "skills" / "rule.md").exists())
 
     def test_write_file_to_skills_blocked(self):
         results = execute_tool_calls(

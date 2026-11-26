@@ -781,13 +781,15 @@ Summarize the root cause of the {package_name} build failure and what fix is nee
 
     def read_agent_skills(self):
         """Return sorted (name, content) pairs for workspace agent-skill
-        documents in <workspace>/.agents/skills/*.md. Scripts and other
-        non-.md files in that directory are not skill documents and are
-        skipped; a missing directory yields an empty list."""
-        skills_dir = self.base_dir / ".agents" / "skills"
-        if not skills_dir.is_dir():
-            return []
-        out = []
-        for skill_file in sorted(skills_dir.glob("*.md")):
-            out.append((skill_file.stem, skill_file.read_text(encoding="utf-8")))
-        return out
+        documents in <workspace>/.agents/skills/*.md and <workspace>/_agents/skills/*.md.
+        Scripts and other non-.md files in those directories are not skill
+        documents and are skipped; a missing directory yields no entries. When
+        the same name exists in both, the .agents/ copy wins."""
+        out = {}
+        for parent in (".agents", "_agents"):
+            skills_dir = self.base_dir / parent / "skills"
+            if not skills_dir.is_dir():
+                continue
+            for skill_file in sorted(skills_dir.glob("*.md")):
+                out.setdefault(skill_file.stem, skill_file.read_text(encoding="utf-8"))
+        return sorted(out.items())

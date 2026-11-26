@@ -251,7 +251,7 @@ def parse_agents_md_scripts(agents_text, scripts_dir):
 
 _POST_UPDATE_KEYWORDS = ("version", "update", "upgrade", "after", "post", "changed")
 _POST_UPDATE_SCRIPT_RE = re.compile(
-    r'(?<![A-Za-z0-9_\.\/\-#])((?:\.agents/skills/|tool-scripts/|skills/)?[A-Za-z0-9][A-Za-z0-9._-]*\.sh)'
+    r'(?<![A-Za-z0-9_\.\/\-#])((?:[._]agents/skills/|tool-scripts/|skills/)?[A-Za-z0-9][A-Za-z0-9._-]*\.sh)'
 )
 
 

@@ -88,6 +88,11 @@ class TestParsePostUpdateScripts(unittest.TestCase):
         self.assertEqual(parse_post_update_scripts(text),
                          [".agents/skills/rebuild-assets.sh"])
 
+    def test_underscore_agents_path(self):
+        text = "After changing the version, call _agents/skills/update.sh.\n"
+        self.assertEqual(parse_post_update_scripts(text),
+                         ["_agents/skills/update.sh"])
+
     def test_no_keywords_means_no_scripts(self):
         text = ("Some unrelated housekeeping mentioning make.sh and build.sh "
                 "without any relevant context.\n")

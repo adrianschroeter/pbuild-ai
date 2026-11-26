@@ -10,7 +10,7 @@ If a newer version exists, you MUST complete ALL steps before stopping.
 
 MANDATORY PROJECT STEPS: The "Additional context (AGENTS.md + skill rules)" section at the end of this message may define REQUIRED project steps that must run after a version change (for example a rule such as "After changed the package version in the spec file: make sure to call .agents/skills/something.sh"). Treat every such rule as MANDATORY, with the same priority as the numbered steps below.
 - Perform those project steps AFTER the Version tag and .changes edits are done, and BEFORE you stop.
-- A script named in AGENTS.md must be executed with run_tool_script, passing the script reference exactly as written in AGENTS.md — a workspace-relative path such as .agents/skills/something.sh is a valid script_name.
+- A script named in AGENTS.md must be executed with run_tool_script, passing the script reference exactly as written in AGENTS.md — a workspace-relative path such as .agents/skills/something.sh (or _agents/skills/something.sh) is a valid script_name.
 - If a mandated step cannot be performed because the script is missing, execution is blocked, or the script exits with a non-zero status, do NOT continue silently and do NOT report success. Respond with a line containing exactly [ABORT: reason] and make no further file changes.
 
 Steps (do them in order, never skip any):

@@ -22,14 +22,16 @@ _ARCHIVE_EXTS = ('.tar.gz', '.tgz', '.tar.bz2', '.tar.xz', '.tar', '.zip')
 
 # Directories searched, in order, when run_tool_script gets a bare script name.
 # Scripts may only be executed from these directories; they hold user-owned
-# content which the AI must never be able to author itself.
-_TOOL_SCRIPT_DIRS = ("tool-scripts", "skills", ".agents/skills")
+# content which the AI must never be able to author itself. .agents/skills and
+# _agents/skills are equivalent spellings (dot or underscore).
+_TOOL_SCRIPT_DIRS = ("tool-scripts", "skills", ".agents/skills", "_agents/skills")
+_SCRIPT_DIRS_TEXT = "tool-scripts/, skills/, .agents/skills/ or _agents/skills/"
 
 # Directories the AI may never create, modify, delete or move files in. The
-# whole .agents tree is protected (not only .agents/skills/) so the AI cannot
-# plant scripts for later execution — e.g. writing a helper script into
-# .agents/ and asking the user (or run_tool_script) to run it.
-_PROTECTED_WRITE_DIRS = ("tool-scripts", "skills", ".agents")
+# whole .agents/_agents trees are protected (not only their skills/ subdir) so
+# the AI cannot plant scripts for later execution — e.g. writing a helper
+# script into .agents/ and asking the user (or run_tool_script) to run it.
+_PROTECTED_WRITE_DIRS = ("tool-scripts", "skills", ".agents", "_agents")
 
 
 def _write_blocked_reason(file_path, workspace, action, shown=None):
@@ -71,9 +73,10 @@ def reset_tool_script_grants():
 def _resolve_tool_script(workspace, manager, script_name):
     """Resolve a run_tool_script reference to a path inside the workspace.
 
-    Accepts a bare script name (searched under tool-scripts/, skills/ and
-    .agents/skills/) or a workspace-relative path inside one of those
-    directories, such as '.agents/skills/post-update.sh'. Paths elsewhere in
+    Accepts a bare script name (searched under tool-scripts/, skills/,
+    .agents/skills/ and _agents/skills/) or a workspace-relative path inside
+    one of those directories, such as '.agents/skills/post-update.sh' or
+    '_agents/skills/post-update.sh'. Paths elsewhere in
     the workspace are rejected: only user-owned scripts from the known script
     directories may ever be executed. Returns (path, error); path is None when
     unresolvable, and error is None when nothing exists at all and no script
@@ -90,7 +93,7 @@ def _resolve_tool_script(workspace, manager, script_name):
             if not any(candidate.is_relative_to((workspace / base).resolve(strict=False))
                        for base in _TOOL_SCRIPT_DIRS):
                 return None, (f"Error: Script '{script_name}' is not executable: scripts can "
-                              "only run from tool-scripts/, skills/ or .agents/skills/.")
+                              f"only run from {_SCRIPT_DIRS_TEXT}.")
             return candidate, None
     for base in _TOOL_SCRIPT_DIRS:
         candidate = (workspace / base / name).resolve(strict=False)
@@ -98,8 +101,8 @@ def _resolve_tool_script(workspace, manager, script_name):
             return candidate, None
     if not any((workspace / base).is_dir() for base in _TOOL_SCRIPT_DIRS):
         return None, None
-    return None, (f"Error: Script '{script_name}' not found in tool-scripts/, skills/, "
-                  "or .agents/skills/ (a workspace-relative path is also accepted).")
+    return None, (f"Error: Script '{script_name}' not found in {_SCRIPT_DIRS_TEXT} "
+                  "(a workspace-relative path is also accepted).")
 
 
 MODIFICATION_TOOLS = frozenset({"write_file", "edit_file", "remove_file", "rename_file", "run_tool_script"})
@@ -555,7 +558,7 @@ def build_tools_list(interactive=False):
             "type": "function",
             "function": {
                 "name": "run_tool_script",
-                "description": "Execute a user-owned project script inside the workspace. Pass either a bare script name (looked up in tool-scripts/, skills/ and .agents/skills/) or a workspace-relative path inside one of those directories, exactly as written in AGENTS.md, e.g. .agents/skills/post-update.sh. Scripts are only executable from those three directories; never create your own scripts and try to run them.",
+                "description": "Execute a user-owned project script inside the workspace. Pass either a bare script name (looked up in tool-scripts/, skills/, .agents/skills/ and _agents/skills/) or a workspace-relative path inside one of those directories, exactly as written in AGENTS.md, e.g. .agents/skills/post-update.sh. Scripts are only executable from those directories; never create your own scripts and try to run them.",
                 "parameters": {
                     "type": "object",
                     "properties": {

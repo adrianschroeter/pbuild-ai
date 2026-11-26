@@ -195,7 +195,12 @@ Running inside a VM is not required but adds an extra layer of safety.
 
 You can extend the tool set by placing scripts in a `tool-scripts/`
 directory. To enable them, pass `--allow-tool-scripts`. pbuild-ai does
-not allow modifying scripts inside this directory.
+not allow modifying scripts inside this directory. Project scripts may
+also live in `skills/`, `.agents/skills/` or `_agents/skills/` (the dot
+and underscore spellings are equivalent); `run_tool_script` only runs
+scripts from these directories, never from elsewhere in the workspace.
+Markdown documents in `.agents/skills/` (or `_agents/skills/`) are loaded
+as project skill rules for the AI.
 
 ## Advanced options
 

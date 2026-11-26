@@ -1434,7 +1434,8 @@ def _prefetch_summary(data):
 
 
 def _agent_skill_blocks(agent_skills):
-    """Render workspace agent-skill documents (.agents/skills/*.md) as named
+    """Render workspace agent-skill documents (.agents/skills/*.md and
+    _agents/skills/*.md) as named
     context blocks, so the AI sees the same project skills a human would."""
     return "\n\n".join(
         f"--- Skill: {name} ---\n{content}"
@@ -2026,8 +2027,7 @@ if __name__ == "__main__":
     # still keep the mechanical update round from running their scripts.
     agent_skills = manager.read_agent_skills()
     for _skill_name, _skill_content in agent_skills:
-        print(f"[SKILL LOADED] {_skill_name}.md (agent skill) from "
-              f"{manager.base_dir / '.agents' / 'skills'}")
+        print(f"[SKILL LOADED] {_skill_name}.md (agent skill)")
         skill_manager.note_skill_used(_skill_name)
     agent_skills_text = _agent_skill_blocks(agent_skills)
     if agent_skills_text:
@@ -2106,7 +2106,7 @@ if __name__ == "__main__":
         
         scripts_dir = Path(WORKSPACE_DIR) / "tool-scripts"
         if not scripts_dir.is_dir():
-            if not any((Path(WORKSPACE_DIR) / _d).is_dir() for _d in ("skills", ".agents/skills")):
+            if not any((Path(WORKSPACE_DIR) / _d).is_dir() for _d in ("skills", ".agents/skills", "_agents/skills")):
                 print("[INFO] --allow-tool-scripts set but no tool-scripts/ directory found.")
             return
 

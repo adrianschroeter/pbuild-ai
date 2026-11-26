@@ -1,4 +1,4 @@
-"""Tests for loading workspace agent skills from .agents/skills/*.md."""
+"""Tests for loading workspace agent skills from .agents/skills/*.md and _agents/skills/*.md."""
 
 import os
 import shutil
@@ -47,6 +47,30 @@ class TestReadAgentSkills(unittest.TestCase):
         (self.skills_dir / "run.sh").write_text("#!/bin/sh\n")
         skills = self._manager().read_agent_skills()
         self.assertEqual(skills, [("A", "aaa"), ("B", "bbb")])
+
+    def test_loads_underscore_agents_skills(self):
+        udir = self.base / "_agents" / "skills"
+        udir.mkdir(parents=True)
+        (udir / "RULE.md").write_text("underscore rule")
+        (udir / "run.sh").write_text("#!/bin/sh\n")
+        self.assertEqual(self._manager().read_agent_skills(),
+                         [("RULE", "underscore rule")])
+
+    def test_both_dirs_merged_sorted(self):
+        self.skills_dir.mkdir(parents=True)
+        (self.skills_dir / "B.md").write_text("dot b")
+        (self.base / "_agents" / "skills").mkdir(parents=True)
+        (self.base / "_agents" / "skills" / "A.md").write_text("underscore a")
+        self.assertEqual(self._manager().read_agent_skills(),
+                         [("A", "underscore a"), ("B", "dot b")])
+
+    def test_dot_agents_wins_on_name_collision(self):
+        self.skills_dir.mkdir(parents=True)
+        (self.skills_dir / "SAME.md").write_text("from dot")
+        udir = self.base / "_agents" / "skills"
+        udir.mkdir(parents=True)
+        (udir / "SAME.md").write_text("from underscore")
+        self.assertEqual(self._manager().read_agent_skills(), [("SAME", "from dot")])
 
 
 class TestAgentSkillBlocks(unittest.TestCase):
