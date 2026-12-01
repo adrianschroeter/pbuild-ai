@@ -24,54 +24,228 @@ from pathlib import Path
 from pbuild_ai.spinner import Spinner, YELLOW
 
 
-def _extract_shell_command(text: str) -> str | None:
-    """Strip markdown and natural language from AI output, return first shell command."""
-    if not text:
-        return None
-    lines = text.split("\n")
-    for line in lines:
-        line = line.strip()
-        if not line:
-            continue
-        # Strip surrounding backticks
-        line = line.strip("`").strip()
-        if not line:
-            continue
-        # Strip markdown formatting
-        line = re.sub(r'^\*{1,2}(.+?)\*{1,2}(?:\s|$)', r'\1 ', line, count=1)
-        line = re.sub(r'^#+\s+', '', line)
-        line = re.sub(r'^[-*+]\s+', '', line)
-        line = re.sub(r'^\d+\.\s+', '', line)
-        line = line.strip()
-        if not line:
-            continue
-        # Skip lines that are exclusively markdown separators
-        if re.match(r'^[-*=_#]{3,}\s*$', line):
-            continue
-        # Skip natural language: starts with a capital letter followed by lowercase
-        if re.match(r'^[A-Z]([a-z]|\s)', line):
-            continue
-        # Skip lines that end with English sentence punctuation (period after word,
-        # not period as a shell argument like `find .`)
-        if re.match(r'^[A-Za-z]', line) and re.search(r'\w[.:?]$', line.rstrip()):
-            continue
-        # Skip lines that are too long for a single shell command
-        if len(line) > 500:
-            continue
-        # Skip JSON key-value fragments (e.g. "thought": {, "analysis": [)
-        if re.search(r'"[a-zA-Z_]+"\s*[:=]', line):
-            continue
-        # Skip lines that start with RPM macro characters or shell comments
-        if re.match(r'^[%#]', line):
-            continue
-        # Validate it looks like a shell command
-        if not re.match(r'^[a-z./$\'0-9_]', line) and not re.match(r'^[A-Z_][A-Z_0-9]*=', line):
-            continue
-        return line
-    return None
+class BuildrootSession:
+    """Interactive shell inside an RPM build environment, driven over a PTY.
+
+    pbuild opens its shell only after the build failed, so start() re-runs
+    the last build (--shell-after-fail) and waits — possibly several
+    minutes — for the shell prompt. run() then sends a command and collects
+    output until the next prompt. close() terminates pbuild and releases the
+    build root; always close before starting the next rebuild."""
+
+    _SHELL_PROMPT_RE = re.compile(r'[#\$>]\s*(\x1b\[[0-9;]*m)?\s*$')
+
+    def __init__(self, cmd, base_dir, label="DEEP", debug=False):
+        self.cmd = list(cmd)
+        self.base_dir = base_dir
+        self.label = label
+        self.debug = debug
+        self.collected = ""
+        self._master_fd = None
+        self._proc = None
+
+    def _read(self, timeout=10, wait_prompt=False):
+        """Read PTY output for up to *timeout* seconds; with wait_prompt, stop
+        shortly after a shell prompt appears (two quiet polls)."""
+        import select
+        end = time.time() + timeout
+        buf = ""
+        while time.time() < end:
+            r, _, _ = select.select([self._master_fd], [], [], 0.5)
+            if r:
+                try:
+                    data = os.read(self._master_fd, 4096).decode('utf-8', errors='replace')
+                    if not data:
+                        break
+                    buf += data
+                    self.collected += data
+                    print(data, end='', flush=True)
+                    if wait_prompt and self._SHELL_PROMPT_RE.search(buf):
+                        time.sleep(0.2)
+                        r2, _, _ = select.select([self._master_fd], [], [], 0.2)
+                        if not r2:
+                            break
+                        else:
+                            try:
+                                extra = os.read(self._master_fd, 4096).decode('utf-8', errors='replace')
+                                buf += extra
+                                self.collected += extra
+                                print(extra, end='', flush=True)
+                            except OSError:
+                                break
+                            break
+                except OSError:
+                    break
+        return buf
+
+    def _write(self, text):
+        os.write(self._master_fd, (text + "\n").encode('utf-8'))
+
+    def _wait_for_shell(self, timeout=600):
+        """Read PTY output until a shell prompt appears, process exit, or timeout.
+        Returns True, the sentinel strings 'UNRESOLVABLE' / 'ENV_FAILURE', or False."""
+        import select
+        print(f"[{self.label}] Waiting for build to fail and shell to open (timeout {timeout}s)...")
+        end = time.time() + timeout
+        while time.time() < end:
+            # Check if pbuild exited before select timeout
+            if self._proc.poll() is not None:
+                collected_all = self.collected
+                _lower = collected_all.lower()
+                if "unresolvable" in _lower or "nothing provides" in _lower:
+                    print(f"\n[{self.label}] pbuild exited early (code {self._proc.returncode}) — unresolvable dependencies detected.")
+                    for _line in collected_all.split("\n"):
+                        if "unresolvable" in _line.lower() or "nothing provides" in _line.lower():
+                            print(f"  [DEP] {_line.strip()}")
+                    return "UNRESOLVABLE"
+                elif "no buildstatus set" in _lower or "failed to get" in _lower:
+                    print(f"\n[{self.label}] pbuild exited early (code {self._proc.returncode}) — build environment setup failure.")
+                    print(f"[{self.label}] VM/KVM build root stale — retry with --clean instead of --no-clean.")
+                    return "ENV_FAILURE"
+                else:
+                    print(f"\n[{self.label}] pbuild exited early (code {self._proc.returncode}) — build setup failed before shell could open.")
+                print(f"[{self.label}] Bailing out of shell wait. Use --fix to resolve build setup issues.")
+                return False
+            r, _, _ = select.select([self._master_fd], [], [], 1.0)
+            if r:
+                try:
+                    data = os.read(self._master_fd, 4096).decode('utf-8', errors='replace')
+                    if not data:
+                        break
+                    self.collected += data
+                    print(data, end='', flush=True)
+                    if self._SHELL_PROMPT_RE.search(self.collected[-200:]):
+                        time.sleep(0.3)
+                        r2, _, _ = select.select([self._master_fd], [], [], 0.3)
+                        if not r2:
+                            print(f"\n[{self.label}] Shell ready. Starting investigation.")
+                            return True
+                except OSError:
+                    break
+        if self._proc.poll() is not None:
+            print(f"\n[{self.label}] pbuild exited (code {self._proc.returncode}) during shell wait. Bailing out.")
+            return False
+        print(f"\n[{self.label}] Timed out waiting for shell prompt. Proceeding anyway.")
+        return False
+
+    def start(self, timeout=600):
+        """Spawn pbuild and wait for the failed-build shell. Returns True when
+        the shell is usable, 'UNRESOLVABLE' or 'ENV_FAILURE' when no build
+        environment can be created (the process is already closed then), or
+        False on timeout / unexpected exit."""
+        from pbuild_ai.pbuild_ai import _cleanup_stale_build_processes
+        _cleanup_stale_build_processes()
+        import pty
+        print(f"[{self.label}] Starting build environment shell...")
+        print(f"[EXEC] {' '.join(self.cmd)}")
+        master_fd, slave_fd = pty.openpty()
+        self._proc = subprocess.Popen(self.cmd, cwd=self.base_dir,
+                                      stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
+                                      close_fds=True, start_new_session=True)
+        os.close(slave_fd)  # Close parent's copy so PTY master sees EOF on child exit
+        self._master_fd = master_fd
+        status = self._wait_for_shell(timeout)
+        if status in ("UNRESOLVABLE", "ENV_FAILURE"):
+            self.close()
+            return status
+        # The historical deep-analyze flow also probes on a plain False.
+        self.run("cd ~/rpmbuild/BUILD/*-build/ 2>/dev/null || cd ~/rpmbuild/BUILD/*/ 2>/dev/null || true")
+        self.run("pwd && ls -la")
+        return status
+
+    def run(self, command, timeout=15):
+        """Send a command and return its output (until the next prompt)."""
+        print(f"[{self.label}] Running: {command}")
+        self._write(command)
+        out = self._read(timeout, wait_prompt=True)
+        if not out or not out.strip():
+            out = self._read(10, wait_prompt=True)
+        return out
+
+    def close(self):
+        """Terminate pbuild (whole process group, e.g. qemu) and release the PTY.
+        Safe to call more than once."""
+        if self._proc is not None:
+            try:
+                os.write(self._master_fd, b"exit\n")
+                time.sleep(1)
+            except Exception:
+                pass
+            try:
+                # Kill entire process group (pbuild + all children like qemu)
+                pgid = os.getpgid(self._proc.pid)
+                os.killpg(pgid, signal.SIGTERM)
+                try:
+                    self._proc.wait(timeout=10)
+                except Exception:
+                    os.killpg(pgid, signal.SIGKILL)
+                self._proc.wait()
+            except Exception:
+                pass
+            self._proc = None
+        if self._master_fd is not None:
+            try:
+                os.close(self._master_fd)
+            except Exception:
+                pass
+            self._master_fd = None
 
 
-from pbuild_ai.diff_utils import show_diff
+class BuildrootRunner:
+    """Lazy BuildrootSession adapter used by the run_in_buildroot tool.
+
+    The first tool call re-creates the failed build environment and opens
+    the shell (can take several minutes); later calls reuse it. close() must
+    run before the next rebuild — pbuild holds the build root while the
+    shell is open. When the environment cannot be created, further calls
+    return an explanatory error and the flags tell the fix loop what to do
+    (env_failure -> retry the build with --clean)."""
+
+    def __init__(self, session_factory):
+        self._session_factory = session_factory
+        self._session = None
+        self._unavailable = None
+        self.env_failure = False
+
+    def run(self, commands):
+        if self._unavailable:
+            return f"Error: run_in_buildroot unavailable — {self._unavailable}."
+        if self._session is None:
+            print("[BUILDROOT] Opening build environment shell (re-runs the failed "
+                  "build; this can take several minutes)...", flush=True)
+            session = self._session_factory()
+            status = session.start()
+            if status == "ENV_FAILURE":
+                # Real sessions close themselves on the sentinel; close is
+                # idempotent, and this also covers test/alternative sessions.
+                session.close()
+                self.env_failure = True
+                self._unavailable = ("build environment setup failure (stale build root); "
+                                     "pbuild-ai will retry the build with --clean")
+                return f"Error: run_in_buildroot unavailable — {self._unavailable}."
+            if status == "UNRESOLVABLE":
+                session.close()
+                self._unavailable = ("unresolvable build dependencies — no build environment "
+                                     "exists to inspect; fix the BuildRequires from the build log")
+                return f"Error: run_in_buildroot unavailable — {self._unavailable}."
+            if status is not True:
+                session.close()
+                self._unavailable = "the build environment shell did not open (timeout or unexpected pbuild exit)"
+                return f"Error: run_in_buildroot unavailable — {self._unavailable}."
+            self._session = session
+        parts = []
+        for _c in commands:
+            try:
+                out = self._session.run(_c)
+                parts.append(f"$ {_c}\n{(out or '').strip() or '(no output)'}")
+            except Exception as e:
+                parts.append(f"$ {_c}\n[error: {e}]")
+        return "\n".join(parts)
+
+    def close(self):
+        if self._session is not None:
+            self._session.close()
+            self._session = None
 
 
 class RpmSourceManager:
@@ -117,7 +291,6 @@ class RpmSourceManager:
             "fetch_sources": ["spectool", "-g", "-R", "{0}"],
             "lint": ["rpmlint", "{0}"]
         }
-        self.deep_exploration = ""
         self.do_clean = do_clean
         self.vm_type = vm_type
         self.vm_memory = vm_memory
@@ -481,9 +654,9 @@ class RpmSourceManager:
             err += "\n".join(stdout.split('\n')[-100:]) if stdout else "No output"
             return False, err
 
-    def run_deep_analyze_shell(self, package_name=None, ai=None, full_context=None, project_mode=False, debug=False, deep_analyze_prompt=""):
-        from pbuild_ai.pbuild_ai import _cleanup_stale_build_processes
-        _cleanup_stale_build_processes()
+    def _shell_after_fail_cmd(self, package_name=None, project_mode=False):
+        """pbuild command that rebuilds the package and drops into a shell in
+        the build root when the build fails."""
         cmd = ["pbuild"]
         if self.root_dir:
             cmd.extend(["--root", self.root_dir])
@@ -502,235 +675,13 @@ class RpmSourceManager:
             cmd.extend(["--vm-memory", self.vm_memory])
         if self.flavor:
             cmd.extend(["--buildflavor", self.flavor])
+        return cmd
 
-        collected = ""
-        self.deep_exploration = ""
-        print(f"[DEEP] AI-driven investigation in build env for {package_name or 'package'}...")
-        print(f"[EXEC] {' '.join(cmd)}")
-
-        import pty
-        import select
-
-        _SHELL_PROMPT_RE = re.compile(r'[#\$>]\s*(\x1b\[[0-9;]*m)?\s*$')
-
-        master_fd, slave_fd = pty.openpty()
-        t0 = time.time()
-        proc = subprocess.Popen(cmd, cwd=self.base_dir,
-                               stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
-                               close_fds=True, start_new_session=True)
-        os.close(slave_fd)  # Close parent's copy so PTY master sees EOF on child exit
-
-        def pty_read(timeout=10, wait_prompt=False):
-            nonlocal collected
-            end = time.time() + timeout
-            buf = ""
-            while time.time() < end:
-                r, _, _ = select.select([master_fd], [], [], 0.5)
-                if r:
-                    try:
-                        data = os.read(master_fd, 4096).decode('utf-8', errors='replace')
-                        if not data:
-                            break
-                        buf += data
-                        collected += data
-                        print(data, end='', flush=True)
-                        if wait_prompt and _SHELL_PROMPT_RE.search(buf):
-                            time.sleep(0.2)
-                            r2, _, _ = select.select([master_fd], [], [], 0.2)
-                            if not r2:
-                                break
-                            else:
-                                try:
-                                    extra = os.read(master_fd, 4096).decode('utf-8', errors='replace')
-                                    buf += extra
-                                    collected += extra
-                                    print(extra, end='', flush=True)
-                                except OSError:
-                                    break
-                                break
-                    except OSError:
-                        break
-            return buf
-
-        def pty_write(text):
-            os.write(master_fd, (text + "\n").encode('utf-8'))
-
-        def _wait_for_shell(timeout=600):
-            """Read PTY output until a shell prompt appears, process exit, or timeout."""
-            nonlocal collected
-            print(f"[DEEP] Waiting for build to fail and shell to open (timeout {timeout}s)...")
-            end = time.time() + timeout
-            while time.time() < end:
-                # Check if pbuild exited before select timeout
-                if proc.poll() is not None:
-                    collected_all = collected
-                    _lower = collected_all.lower()
-                    if "unresolvable" in _lower or "nothing provides" in _lower:
-                        print(f"\n[DEEP] pbuild exited early (code {proc.returncode}) — unresolvable dependencies detected.")
-                        for _line in collected_all.split("\n"):
-                            if "unresolvable" in _line.lower() or "nothing provides" in _line.lower():
-                                print(f"  [DEP] {_line.strip()}")
-                        return "UNRESOLVABLE"
-                    elif "no buildstatus set" in _lower or "failed to get" in _lower:
-                        print(f"\n[DEEP] pbuild exited early (code {proc.returncode}) — build environment setup failure.")
-                        print(f"[DEEP] VM/KVM build root stale — retry with --clean instead of --no-clean.")
-                        return "ENV_FAILURE"
-                    else:
-                        print(f"\n[DEEP] pbuild exited early (code {proc.returncode}) — build setup failed before shell could open.")
-                    print(f"[DEEP] Bailing out of shell wait. Use --fix to resolve build setup issues.")
-                    return False
-                r, _, _ = select.select([master_fd], [], [], 1.0)
-                if r:
-                    try:
-                        data = os.read(master_fd, 4096).decode('utf-8', errors='replace')
-                        if not data:
-                            break
-                        collected += data
-                        print(data, end='', flush=True)
-                        if _SHELL_PROMPT_RE.search(collected[-200:]):
-                            time.sleep(0.3)
-                            r2, _, _ = select.select([master_fd], [], [], 0.3)
-                            if not r2:
-                                print(f"\n[DEEP] Shell ready. Starting investigation.")
-                                return True
-                    except OSError:
-                        break
-            if proc.poll() is not None:
-                print(f"\n[DEEP] pbuild exited (code {proc.returncode}) during shell wait. Bailing out.")
-                return False
-            print(f"\n[DEEP] Timed out waiting for shell prompt. Proceeding anyway.")
-            return False
-
-        def _send_and_wait(command, timeout=15):
-            """Send a command to the PTY and wait for its output (prompt-based)."""
-            print(f"[DEEP] Running: {command}")
-            pty_write(command)
-            return pty_read(timeout, wait_prompt=True)
-
-        try:
-            _shell_ready = _wait_for_shell()
-            if _shell_ready == "ENV_FAILURE":
-                print("[DEEP] Build environment cannot be created (stale build root). Skipping investigation.")
-                return False, "BUILD_ENV_SETUP_FAILURE"
-            if _shell_ready == "UNRESOLVABLE":
-                print("[DEEP] Unresolvable dependencies — build environment cannot be created. Skipping investigation.")
-                return True, "\n".join(collected.strip().split('\n')[-100:])
-            if not _shell_ready:
-                _collected_lower = collected.lower()
-                if "unresolvable" in _collected_lower or "nothing provides" in _collected_lower:
-                    print("[DEEP] Unresolvable dependencies — build environment cannot be created. Skipping investigation.")
-                    return True, "\n".join(collected.strip().split('\n')[-100:])
-                if "no buildstatus set" in _collected_lower or "failed to get" in _collected_lower:
-                    print("[DEEP] Build environment setup failure detected. Skipping investigation.")
-                    return False, "BUILD_ENV_SETUP_FAILURE"
-            _send_and_wait("cd ~/rpmbuild/BUILD/*-build/ 2>/dev/null || cd ~/rpmbuild/BUILD/*/ 2>/dev/null || true")
-            _send_and_wait("pwd && ls -la")
-
-            # Auto-detect cd failure in %prep and inspect tarball
-            if package_name:
-                _, build_log_text = self.get_build_log(package_name)
-                cd_failure = build_log_text and re.search(r'cd:\s*\S+\s*:\s*No such file or directory', build_log_text, re.I)
-                prep_failure = build_log_text and '%prep' in build_log_text
-                if cd_failure and prep_failure:
-                    print(f"[DEEP] Detected cd failure in %prep. Inspecting tarball contents...")
-                    _send_and_wait("echo '--- SOURCES ---' && ls -la ~/rpmbuild/SOURCES/")
-                    _send_and_wait("for f in ~/rpmbuild/SOURCES/*.tar.gz ~/rpmbuild/SOURCES/*.tar.bz2 ~/rpmbuild/SOURCES/*.tar.xz ~/rpmbuild/SOURCES/*.tar; do echo \"=== $f ===\"; tar -tf \"$f\" 2>/dev/null | head -20; done")
-                    _send_and_wait("echo '--- TOP-LEVEL DIRS ---' && for f in ~/rpmbuild/SOURCES/*.tar.gz ~/rpmbuild/SOURCES/*.tar.bz2 ~/rpmbuild/SOURCES/*.tar.xz ~/rpmbuild/SOURCES/*.tar; do echo \"=== $f ===\"; tar -tf \"$f\" 2>/dev/null | sed 's|/.*||' | sort -u; done")
-                    print(f"[DEEP] Tarball inspection complete.")
-
-            max_rounds = 48
-            _last_command = None
-            _last_output = None
-            _diagnosis = None
-            for round_i in range(max_rounds):
-                if round_i == 0:
-                    _cmd_section = "No commands have been run yet. Suggest the first command to investigate the failure."
-                else:
-                    _cmd_section = f"""Last command run: {_last_command}
-
-Output:
-{_last_output[-5000:] if _last_output else '(no output)'}
-
-Everything gathered so far from the shell:
-{collected[-15000:]}"""
-                combined_prompt = f"""{deep_analyze_prompt + chr(10) if deep_analyze_prompt else ''}You have an interactive shell inside the failed RPM build environment at ~/rpmbuild/BUILD/. The build of {package_name} failed.
-
-{_cmd_section}
-
-Do you have enough information to diagnose and fix the {package_name} build failure?
-- If YES: Start your response with "DONE:" then explain the root cause and the specific fix needed.
-- If NO: Start your response with "NEXT:" then output a SINGLE raw shell command to run next. NO markdown, NO backticks, NO explanation — just the command after "NEXT:"."""
-                print(f"\n[DEEP] Asking AI (round {round_i+1}/{max_rounds})...")
-                if debug:
-                    print(f"[DEEP PROMPT]\n{combined_prompt}\n[/DEEP PROMPT]")
-                raw = ai.analyze("You are investigating a failed RPM build interactively.", combined_prompt, full_context, task="Investigating build failure").strip()
-                if not raw:
-                    print(f"[DEEP] Empty response, skipping round.")
-                    continue
-                _upper = raw.upper()
-                if _upper.startswith("DONE:"):
-                    _diagnosis = raw[5:].strip()
-                    model_name = ai.model if ai else "unknown"
-                    print(f"[DEEP] AI({model_name}) has enough information. Proceeding to fix.")
-                    break
-                if _upper.startswith("NEXT:"):
-                    raw = raw[5:].strip()
-                command = _extract_shell_command(raw)
-                if command is None:
-                    print(f"[DEEP] No valid command found in response, skipping round.")
-                    continue
-                if command.lower().startswith("exit") or not command:
-                    print(f"[DEEP] AI finished investigation.")
-                    break
-                output = _send_and_wait(command, timeout=15)
-                if not output or not output.strip():
-                    output = pty_read(10, wait_prompt=True)
-                _last_command = command
-                _last_output = output
-
-            if _diagnosis:
-                print(f"\n[DEEP] Final diagnosis:\n{_diagnosis}\n")
-            else:
-                final_prompt = f"""The interactive investigation is complete. Here is everything collected from the build environment:
-
-{collected[-20000:]}
-
-Summarize the root cause of the {package_name} build failure and what fix is needed. Be specific."""
-                if debug:
-                    print(f"\n[DEEP PROMPT]\n{final_prompt}\n[/DEEP PROMPT]")
-                summary = ai.analyze("You summarize build failure investigations.", final_prompt, full_context, task="Summarizing build investigation")
-                print(f"\n[DEEP] Final diagnosis:\n{summary}\n")
-
-        except Exception as e:
-            print(f"[DEEP ERROR] {e}")
-        finally:
-            elapsed = time.time() - t0
-            self.pbuild_calls += 1
-            self.pbuild_time += elapsed
-            self.deep_exploration = collected
-            try:
-                os.write(master_fd, b"exit\n")
-                time.sleep(1)
-            except:
-                pass
-            # Kill entire process group (pbuild + all children like qemu)
-            pgid = os.getpgid(proc.pid)
-            os.killpg(pgid, signal.SIGTERM)
-            try:
-                proc.wait(timeout=10)
-            except:
-                os.killpg(pgid, signal.SIGKILL)
-            proc.wait()
-            try:
-                os.close(master_fd)
-            except:
-                pass
-            try:
-                os.close(slave_fd)
-            except:
-                pass
-
-        return True, "\n".join(collected.strip().split('\n')[-100:])
+    def make_buildroot_session(self, package_name=None, project_mode=False):
+        """Return a not-yet-started BuildrootSession: an interactive shell in
+        the build root of package_name's failed build."""
+        return BuildrootSession(self._shell_after_fail_cmd(package_name, project_mode),
+                                self.base_dir, label="BUILDROOT")
 
     def run_full_project_build(self, stream_output=False, force_clean=False, dist=None):
         cmd = ["pbuild", "--abort-on-fail"]

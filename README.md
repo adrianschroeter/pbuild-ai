@@ -206,13 +206,17 @@ as project skill rules for the AI.
 
 ### `--deep-analyze`
 
-Opens an interactive investigation session inside the build
-environment right away. pbuild-ai can execute any command inside it to diagnose
-failures. If a fix is applied, the changes are exported as a patch file
-and the spec file is updated to include it.
+Gives the AI the `run_in_buildroot` tool during the fix loop: an
+interactive shell inside the build environment (VM/chroot) of the failed
+build — source tree under `~/rpmbuild/BUILD/`, spec and patches under
+`~/rpmbuild/SOURCES/`, all BuildRequires installed. The AI batches shell
+commands into single tool calls (`ls`, `rpm -q`, `pkg-config`,
+`rpmbuild -bi --short-circuit ...`) and can investigate and fix in the
+same round. The environment is re-created on the first call (it can take
+several minutes) and released before the next rebuild.
 
-This mode may get enabled automatically when the AI is unsure about
-the cause of an error.
+Without this flag, the AI can still request the tool for a single fix
+attempt by marking its analysis with `[DEEP_ANALYZE]`.
 
 ### `--modify PROMPT`
 
@@ -308,8 +312,8 @@ integer-like strings become ints, and `true`/`false`/`yes`/`no` become
 booleans. Everything else is passed as a string.
 
 `think`/`thinking` is sent as Ollama's top-level `think` field (it is
-enabled by default for tool-calling rounds). If the model does not support
-thinking, pbuild-ai retries without it.
+enabled by default for tool-calling rounds; see also `--thinking-level`).
+If the model does not support thinking, pbuild-ai retries without it.
 
 `force_tools` (default `true`) makes tool-calling rounds require a tool
 call instead of relying on a nudge. The AI gets an additional `finish` tool
@@ -331,6 +335,25 @@ stdout stays machine-parseable:
 
 ```bash
 pbuild-ai --fix --show-thinking bc
+```
+
+### `--thinking-level LEVEL`
+
+Controls how much reasoning the model spends per round — the main cost
+driver when a model rambles through thousands of thinking tokens before
+emitting a single tool call:
+
+| Level | Effect |
+|-------|--------|
+| `auto` (default) | Thinking on for tool-calling rounds of thinking-capable models (historical behaviour) |
+| `off` | Thinking disabled (Ollama `think=false`, OpenAI `reasoning_effort=none`); tool rounds also get a smaller output budget |
+| `on` | Thinking enabled |
+| `low` / `medium` / `high` | Request that thinking budget where the server supports it (Ollama `think` level string, OpenAI `reasoning_effort`) |
+
+An explicit `--ai-option think=...` always overrides the level.
+
+```bash
+pbuild-ai --fix --thinking-level low bc
 ```
 
 ### `--generate PROMPT`

@@ -60,10 +60,10 @@ if __name__ == "__main__" and "--version" in sys.argv:
 
 from pbuild_ai.manifest import list_packages, find_spec_files
 from pbuild_ai.diff_utils import show_diff, write_with_diff
-from pbuild_ai.tools import execute_tool_calls, build_tools_list
+from pbuild_ai.tools import execute_tool_calls, build_tools_list, RUN_IN_BUILDROOT_TOOL
 from pbuild_ai.skill_manager import SkillManager
 from pbuild_ai.llm_client import LlmAnalyzer
-from pbuild_ai.workspace import RpmSourceManager
+from pbuild_ai.workspace import RpmSourceManager, BuildrootRunner
 from pbuild_ai.parsing import parse_agents_md_scripts, parse_post_update_scripts, parse_failed_package, extract_spec, find_rpm_tags, apply_spec_insertions, fix_remote_asset_formatting, parse_buildroot_install_failures, spec_binary_packages
 from pbuild_ai.context import PbuildContext
 from pbuild_ai.identity import resolve_changelog_author
@@ -1301,6 +1301,44 @@ _SUBCOMMANDS = {
 _PROMPT_SUBCOMMANDS = ("generate", "create", "modify")
 
 
+# Extra system-prompt section for fix rounds where the run_in_buildroot tool
+# is offered — every attempt under --deep-analyze, or a single attempt when
+# the AI asked for it with the [DEEP_ANALYZE] marker. The session itself is
+# lazily started and wired per attempt by the fix loop.
+BUILDROOT_GUIDE = """
+You also have the run_in_buildroot tool: a shell inside the build environment
+where this build just failed (source tree under ~/rpmbuild/BUILD/, spec and
+patches under ~/rpmbuild/SOURCES/, all BuildRequires installed). The FIRST
+call re-creates the environment and can take several minutes — use it when
+the build log alone is not enough. Batch several probe commands into one
+call. Quick re-test after %build ran: rpmbuild -bi --short-circuit
+~/rpmbuild/SOURCES/<pkg>.spec (runs only %install and %files checking).
+Check the environment with rpm -q, pkg-config --list-all, ldd, find. Files
+you change in that shell are NOT part of the package — apply real fixes with
+edit_file/write_file in the workspace."""
+
+
+def _fix_system_prompt(fix_context, buildroot_guide=""):
+    """System prompt for the fix-loop tool rounds — the single source for the
+    first attempt and the per-attempt refresh (they used to be two copies)."""
+    return f"""You are an RPM packager assistant. Fix build failures by using tools.
+
+Use the available tools to make changes. Use read_file with the given path to read it locally. Do NOT use web_fetch to fetch spec files from any remote git hosting site (src.opensuse.org, src.fedoraproject.org, github.com, etc.).
+When you need to inspect source files, use read_file_from_archive with the local source tarball. Do NOT use web_fetch to fetch source files from upstream websites.
+Prefer edit_file for targeted changes — it replaces only the matching text and preserves all other lines. IMPORTANT: include enough surrounding lines so old_string matches ONLY ONE location.
+IMPORTANT: write_file writes the ENTIRE file. You must include ALL lines.
+PRESERVE EVERY LINE YOU ARE NOT CHANGING VERBATIM — do not add, remove, or modify anything beyond the specific fix.
+Keep in mind that your changes need to be reviewed. So keep changes minimal unless stated otherwise: change only what the user's task (when given) or the concrete build failure requires — never unrelated potential issues.
+Make all necessary changes now, then stop.
+Make only ONE edit to each file. Do NOT rewrite or re-edit a file you have already modified in this session. Plan your change carefully, apply it once, then stop.
+You may batch independent READ-ONLY calls (read_file, grep, read_file_from_archive, search_package, web_fetch) into ONE reply to save round trips; only wait for a result when the next call genuinely depends on it. The one-edit-per-file rule above still applies.
+During tool rounds keep your text reply empty or one short sentence — the tool calls are the answer, not prose.
+Note: only the last 2 tool-calling rounds are kept in context — older messages are pruned each round. Do not rely on history beyond the most recent exchange. If you need information you provided earlier, include it again in your current output.{buildroot_guide}
+
+AGENTS.md instructions (follow these):
+{fix_context}"""
+
+
 def _apply_subcommand(argv, isdir=os.path.isdir):
     """Translate the command form ``pbuild-ai generate --prompt "..." [DIR]``
     into the option form ``pbuild-ai --generate "..." [DIR]``.
@@ -1852,7 +1890,7 @@ if __name__ == "__main__":
     parser.add_argument("--max-generate-rounds", type=int, default=200, help="Max AI tool-call rounds for --generate/--create (default: 200, 0 = unlimited). From half of them on, the AI is told to stop researching and write the spec file.")
     parser.add_argument("--auto-deps", nargs='?', const=10, type=int, default=0, help="Auto-create missing dependency packages (depth: %(const)d, 0=unlimited, default: disabled)")
     parser.add_argument("--try-build-first", action="store_true", help="Skip initial AI spec analysis; build first and only use AI if build fails")
-    parser.add_argument("--deep-analyze", "-d", action="store_true", help="On build failure, open an interactive shell in the build environment instead of auto-fixing")
+    parser.add_argument("--deep-analyze", "-d", action="store_true", help="On build failure, give the AI the run_in_buildroot tool: an interactive shell in the failed build environment (VM/chroot) it can probe with batched commands while fixing")
     parser.add_argument("--prompt", "-p", default=None, help="Additional hint to include in all analysis prompts sent to AI")
     parser.add_argument("--fresh", action="store_true", help="Discard saved .pai.context and start fresh")
     _interactive_group = parser.add_mutually_exclusive_group()
@@ -1863,6 +1901,7 @@ if __name__ == "__main__":
     parser.add_argument("--ai-timeout", type=int, default=None, help="Timeout in seconds for AI API requests (default: 900, overrides AI_TIMEOUT env var; legacy OLLAMA_TIMEOUT is also honored)")
     parser.add_argument("--ai-option", action="append", default=[], help="Pass a model parameter to AI (repeatable, e.g. --ai-option temperature=0.1 --ai-option num_ctx=8192). Thinking-capable models (e.g. qwen3.6) auto-default to thinking=true for tool-calling rounds so they emit tool calls; an explicit value here overrides that default. By default trust_tools=true is set so Ollama models that advertise only 'completion' (e.g. qwen3.8:27b-q4) can still receive tool-calling rounds; --ai-option trust_tools=false restores the strict advertised-capability gate. force_tools=true (default) requires a tool call in tool-calling rounds (finish tool, tool_choice=required, schema-constrained retry); force_tools=false falls back to a text nudge.")
     parser.add_argument("--show-thinking", action="store_true", help="Stream the AI's thinking live to the terminal while the response is generated, instead of waiting on a spinner. Works with thinking-capable models (e.g. qwen3.6); with other models the plain response is streamed as it is generated.")
+    parser.add_argument("--thinking-level", choices=["auto", "off", "on", "low", "medium", "high"], default="auto", help="Control the model's reasoning/thinking output. auto (default): thinking on for tool-calling rounds of thinking-capable models. off: thinking disabled (faster rounds, less output; OpenAI servers get reasoning_effort=none). on: thinking enabled. low/medium/high: request that thinking budget where the server supports it (Ollama 'think' level, OpenAI reasoning_effort). An explicit --ai-option think=... always wins.")
     parser.add_argument("--email", default=None, help="Author for PACKAGE.changes entries ('Name <email>' or just the email). Defaults to the name/email stored in ~/.config/pbuild-ai/config; when unset, interactive runs ask (proposing values from osc, git and $EMAIL) and store the answer.")
     parser.add_argument("--changelog", action="store_true", help="Prepend a changelog entry for the current version, then exit")
     parser.add_argument("--skills-dir", action="append", default=[], help="Extra directory to load skill .py files from (repeatable). Combined with the built-in skills dir and ~/.config/pbuild-ai/skills/ if it exists.")
@@ -1951,6 +1990,7 @@ if __name__ == "__main__":
         ai_timeout=args.ai_timeout or int(os.environ.get("AI_TIMEOUT", os.environ.get("OLLAMA_TIMEOUT", "900"))),
         ai_options=ai_options,
         show_thinking=args.show_thinking,
+        thinking_level=args.thinking_level,
         shell_after_build=args.shell_after_build,
         interactive=_resolve_interactive(args),
         email=args.email or "",
@@ -2033,7 +2073,7 @@ if __name__ == "__main__":
     if agent_skills_text:
         full_context = f"{full_context}\n\n{agent_skills_text}"
 
-    ai = LlmAnalyzer(host=AI_SERVER, model=AI_MODEL_ARG or os.environ.get("AI_MODEL", os.environ.get("OLLAMA_MODEL", "default")), debug=DEBUG, timeout=ctx.ai_timeout, options=ai_options, show_thinking=ctx.show_thinking)
+    ai = LlmAnalyzer(host=AI_SERVER, model=AI_MODEL_ARG or os.environ.get("AI_MODEL", os.environ.get("OLLAMA_MODEL", "default")), debug=DEBUG, timeout=ctx.ai_timeout, options=ai_options, show_thinking=ctx.show_thinking, thinking_level=ctx.thinking_level)
     ai.manager = manager
     ctx.ai = ai
     ctx.full_context = full_context
@@ -2512,19 +2552,8 @@ if __name__ == "__main__":
                     print(f"[DEEP ANALYZE] Clean build also failed. Proceeding with fix loop.")
                     current_build_out = _retry_out
             else:
-                print(f"\n[DEEP ANALYZE] Opening interactive shell for {spec.stem}...")
-                _shell_ok, _shell_result = manager.run_deep_analyze_shell(package_name=spec.stem, ai=ai, full_context=full_context, project_mode=PROJECT_MODE, debug=DEBUG, deep_analyze_prompt=skill_manager.get_deep_analyze_prompt())
-                if not _shell_ok and _shell_result == "BUILD_ENV_SETUP_FAILURE":
-                    print("[DEEP ANALYZE] Build environment setup failure (stale build root). Retrying with --clean...")
-                    _retry_ok, _retry_out = rebuild_func(spec.stem, force_clean=True)
-                    if _retry_ok:
-                        print(f"\n[OK] Build succeeded after --clean retry.")
-                        _deep_retry_ok = True
-                    else:
-                        print(f"[DEEP ANALYZE] Clean build also failed. Proceeding with fix loop.")
-                        current_build_out = _retry_out
-                print("[DEEP ANALYZE] Shell exited. Terminating pbuild and releasing build root...")
-                time.sleep(3)
+                print(f"\n[DEEP ANALYZE] Interactive investigation for {spec.stem} runs inside the fix loop: "
+                      f"the AI gets the run_in_buildroot tool (a shell in the failed build environment).")
         _nolog_clean_retry_done = False
         while fix_attempt < MAX_ATTEMPTS:
             if _deep_retry_ok:
@@ -2638,34 +2667,29 @@ if __name__ == "__main__":
                 print("[FIX] cd failure in %prep — stripping [DEEP_ANALYZE] (fix: list_archive to find actual dir name, then correct %setup -n).")
                 error_analysis = error_analysis.replace("[DEEP_ANALYZE]", "").strip()
                 _latest_analysis = error_analysis
-            # Auto-trigger deep-analyze if AI requests it and we aren't already in that mode
+            # Auto-trigger deep analysis if the AI requests it: instead of a
+            # bespoke pre-loop shell, the fix tool loop of THIS attempt gets
+            # the run_in_buildroot tool (batched commands, same session).
+            _offer_buildroot = False
             if "[DEEP_ANALYZE]" in error_analysis and not DEEP_ANALYZE:
                 if "unresolvable" in build_out_lower or "nothing provides" in build_out_lower:
-                    print("\n[DEEP ANALYZE] AI requested deep analyze but build has unresolvable deps — environment cannot be created. Skipping shell.")
+                    print("\n[DEEP ANALYZE] AI requested deep analyze but build has unresolvable deps — environment cannot be created. Skipping.")
                     error_analysis = error_analysis.replace("[DEEP_ANALYZE]", "").strip()
                     _latest_analysis = error_analysis
                 elif _is_environment_error(current_build_out):
-                    print("\n[DEEP ANALYZE] AI requested deep analyze but build environment setup failed (stale build root). Skipping shell — will retry with --clean automatically.")
+                    print("\n[DEEP ANALYZE] AI requested deep analyze but build environment setup failed (stale build root). Skipping — will retry with --clean automatically.")
                     error_analysis = error_analysis.replace("[DEEP_ANALYZE]", "").strip()
                     _latest_analysis = error_analysis
                 else:
-                    print("\n[DEEP ANALYZE] AI requested interactive investigation. Opening shell...")
-                    _shell_ok, _shell_result = manager.run_deep_analyze_shell(package_name=spec.stem, ai=ai, full_context=full_context, project_mode=PROJECT_MODE, debug=DEBUG, deep_analyze_prompt=skill_manager.get_deep_analyze_prompt())
-                    time.sleep(3)
-                    if not _shell_ok and _shell_result == "BUILD_ENV_SETUP_FAILURE":
-                        print("[DEEP ANALYZE] Shell exited early — build environment setup failure. Skipping re-analysis.")
-                        error_analysis = error_analysis.replace("[DEEP_ANALYZE]", "").strip()
-                        _latest_analysis = error_analysis
-                    else:
-                        print("[DEEP ANALYZE] Shell exited. Re-analyzing with collected data...")
-                        deep_context = f"{full_context}\n\n--- Deep investigation data ---\n{manager.deep_exploration[-20000:]}"
-                        _fixes_ctx = _build_attempted_fixes_context()
-                        _current_spec_da = manager.read_file_safe(spec)
-                        error_analysis = ai.analyze(error_prompt, f"--- Current spec ---\n{_current_spec_da[:5000]}\n\n" + _fixes_ctx + _sanitize_analysis_context(error_context), deep_context, format_json=True, task="Analyzing build failure")
-                        error_analysis = error_analysis.replace("[DEEP_ANALYZE]", "").strip()
-                        _latest_analysis = error_analysis
-                        print(f"\n{_color(AI_COLOR, '--- AI ERROR ANALYSIS (after deep investigation) ---')}\n{error_analysis}\n{_color(AI_COLOR, '------------------------------------------')}\n")
-                        ai._write_analysis_file(error_analysis)
+                    print("\n[DEEP ANALYZE] AI requested interactive investigation — the fix tool loop gets the run_in_buildroot tool.")
+                    _offer_buildroot = True
+                    error_analysis = error_analysis.replace("[DEEP_ANALYZE]", "").strip()
+                    _latest_analysis = error_analysis
+            if "[DEEP_ANALYZE]" in error_analysis and DEEP_ANALYZE:
+                # Deep mode always offers the run_in_buildroot tool in the
+                # following tool loop, so the request marker is served.
+                error_analysis = error_analysis.replace("[DEEP_ANALYZE]", "").strip()
+                _latest_analysis = error_analysis
             if _is_environment_error(current_build_out) and not _external_log:
                 print(f"[RETRY] Environment/VM issue detected. Retrying with --clean...")
                 if PROJECT_MODE:
@@ -2686,22 +2710,27 @@ if __name__ == "__main__":
             fix_context = full_context or 'No AGENTS.md'
             if PROMPT_HINT:
                 fix_context = f"{fix_context}\n\n{task_focus_block(PROMPT_HINT)}"
+            # The run_in_buildroot session starts lazily on the first tool
+            # call and is closed before the next rebuild — pbuild holds the
+            # build root while its shell runs. Offered on every attempt with
+            # --deep-analyze, or for a single attempt when the AI requested
+            # it via the [DEEP_ANALYZE] marker.
+            _br_runner = None
+            _fix_tools = TOOLS
+            _br_guide = BUILDROOT_GUIDE
+            if ((_offer_buildroot or DEEP_ANALYZE) and not _external_log
+                    and not ("unresolvable" in build_out_lower or "nothing provides" in build_out_lower)):
+                _br_runner = BuildrootRunner(
+                    lambda: manager.make_buildroot_session(package_name=spec.stem,
+                                                           project_mode=PROJECT_MODE))
+                _fix_tools = TOOLS + [RUN_IN_BUILDROOT_TOOL]
+                _da_skill_prompt = (skill_manager.get_deep_analyze_prompt() or "").strip()
+                if _da_skill_prompt:
+                    _br_guide = f"{BUILDROOT_GUIDE}\n{_da_skill_prompt}"
             if messages is None:
                 messages = [
-                    {"role": "system", "content": f"""You are an RPM packager assistant. Fix build failures by using tools.
-
-Use the available tools to make changes. Use read_file with the given path to read it locally. Do NOT use web_fetch to fetch spec files from any remote git hosting site (src.opensuse.org, src.fedoraproject.org, github.com, etc.).
-When you need to inspect source files, use read_file_from_archive with the local source tarball. Do NOT use web_fetch to fetch source files from upstream websites.
-Prefer edit_file for targeted changes — it replaces only the matching text and preserves all other lines. IMPORTANT: include enough surrounding lines so old_string matches ONLY ONE location.
-IMPORTANT: write_file writes the ENTIRE file. You must include ALL lines.
-PRESERVE EVERY LINE YOU ARE NOT CHANGING VERBATIM — do not add, remove, or modify anything beyond the specific fix.
-Keep in mind that your changes need to be reviewed. So keep changes minimal unless stated otherwise: change only what the user's task (when given) or the concrete build failure requires — never unrelated potential issues.
-Make all necessary changes now, then stop.
-Make only ONE edit to each file. Do NOT rewrite or re-edit a file you have already modified in this session. Plan your change carefully, apply it once, then stop.
-Note: only the last 2 tool-calling rounds are kept in context — older messages are pruned each round. Do not rely on history beyond the most recent exchange. If you need information you provided earlier, include it again in your current output.
-
-AGENTS.md instructions (follow these):
-{fix_context}"""},
+                    {"role": "system", "content": _fix_system_prompt(
+                        fix_context, _br_guide if _br_runner else "")},
                     {"role": "user", "content": f"""The build for {spec.name} failed.
 Package: {package_name}
 Spec file path: {spec.relative_to(WORKSPACE_DIR)}
@@ -2728,20 +2757,8 @@ NOTE: If this is an 'Installed (but unpackaged) file(s) found:' error, EVERY fil
             else:
                 # Refresh system prompt (cross-mode compat: loaded from --modify or old --fix)
                 if messages and messages[0].get("role") == "system":
-                    messages[0] = {"role": "system", "content": f"""You are an RPM packager assistant. Fix build failures by using tools.
-
-Use the available tools to make changes. Use read_file with the given path to read it locally. Do NOT use web_fetch to fetch spec files from any remote git hosting site (src.opensuse.org, src.fedoraproject.org, github.com, etc.).
-When you need to inspect source files, use read_file_from_archive with the local source tarball. Do NOT use web_fetch to fetch source files from upstream websites.
-Prefer edit_file for targeted changes — it replaces only the matching text and preserves all other lines. IMPORTANT: include enough surrounding lines so old_string matches ONLY ONE location.
-IMPORTANT: write_file writes the ENTIRE file. You must include ALL lines.
-PRESERVE EVERY LINE YOU ARE NOT CHANGING VERBATIM — do not add, remove, or modify anything beyond the specific fix.
-Keep in mind that your changes need to be reviewed. So keep changes minimal unless stated otherwise: change only what the user's task (when given) or the concrete build failure requires — never unrelated potential issues.
-Make all necessary changes now, then stop.
-Make only ONE edit to each file. Do NOT rewrite or re-edit a file you have already modified in this session. Plan your change carefully, apply it once, then stop.
-Note: only the last 2 tool-calling rounds are kept in context — older messages are pruned each round. Do not rely on history beyond the most recent exchange. If you need information you provided earlier, include it again in your current output.
-
-AGENTS.md instructions (follow these):
-{fix_context}"""}
+                    messages[0] = {"role": "system", "content": _fix_system_prompt(
+                        fix_context, _br_guide if _br_runner else "")}
                 messages.append({"role": "assistant", "content": (error_analysis or "")[:2000]})
                 messages.append({"role": "user", "content": f"""The previous fix attempt did not resolve the build for {package_name}. Here is what was changed:
 {_prev_diff_summary}
@@ -2764,7 +2781,23 @@ Here is the new error context:
                             if len(content) > 200:
                                 kept[i]["content"] = content[:100] + f"\n... (truncated, {len(content)} bytes) ...\n" + content[-50:]
                     messages = kept
-            tool_results = ai.call_with_tools(messages, TOOLS, manager, WORKSPACE_DIR, ALLOW_TOOL_SCRIPTS, interactive=INTERACTIVE, max_rounds=ctx.max_rounds, task="Analyzing build failure", file_versions=_file_versions, blocked_files=_blocked_files)
+            try:
+                tool_results = ai.call_with_tools(messages, _fix_tools, manager, WORKSPACE_DIR, ALLOW_TOOL_SCRIPTS, interactive=INTERACTIVE, max_rounds=ctx.max_rounds, task="Analyzing build failure", file_versions=_file_versions, blocked_files=_blocked_files, buildroot_runner=_br_runner)
+            finally:
+                if _br_runner is not None:
+                    # Release the build root before any rebuild can start.
+                    _br_runner.close()
+            if _br_runner is not None and _br_runner.env_failure:
+                print("[DEEP ANALYZE] run_in_buildroot: build environment setup failure "
+                      "(stale build root). Retrying with --clean...")
+                _retry_ok, _retry_out = rebuild_func(spec.stem, force_clean=True)
+                if _retry_ok:
+                    print(f"\n[OK] Build for {spec.name} succeeded after --clean retry.")
+                    build_success2 = True
+                    break
+                print("[DEEP ANALYZE] Clean build also failed. Proceeding with fix loop.")
+                current_build_out = _retry_out
+                continue
             if isinstance(tool_results, str):
                 print(f"[FIX ERROR] {tool_results}")
             elif tool_results:

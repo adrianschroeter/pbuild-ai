@@ -34,7 +34,6 @@ class TestBuildGuard(unittest.TestCase):
         self.manager.run_orphan_build.side_effect = AssertionError("pbuild should not be called")
         self.manager.run_project_build.side_effect = AssertionError("pbuild should not be called")
         self.manager.run_full_project_build.side_effect = AssertionError("pbuild should not be called")
-        self.manager.run_deep_analyze_shell.side_effect = AssertionError("pbuild should not be called")
 
         # AI: needs model attribute for failure messages
         self.ai = MagicMock()
@@ -73,7 +72,6 @@ class TestBuildGuard(unittest.TestCase):
         self.manager.run_orphan_build.assert_not_called()
         self.manager.run_project_build.assert_not_called()
         self.manager.run_full_project_build.assert_not_called()
-        self.manager.run_deep_analyze_shell.assert_not_called()
         self.run_fix_loop.assert_not_called()
         self.assertEqual(result, error_prompt, "error_prompt must be returned unchanged")
 

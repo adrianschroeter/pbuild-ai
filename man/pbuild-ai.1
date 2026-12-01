@@ -121,11 +121,15 @@ fixes any build failures via the AI fix loop (equivalent to
 \fB\-\-generate PROMPT \-\-fix\fR).
 .TP
 .B \-\-deep\-analyze, \-d
-On build failure, open an interactive shell in the build environment
-for manual investigation. If a fix is applied, changes are exported as
-a patch file and the spec file is updated to include it.
-This mode may be triggered automatically when the AI is unsure about
-the cause of an error.
+On build failure, give the AI the \fBrun_in_buildroot\fR tool: an
+interactive shell inside the build environment (VM/chroot) of the failed
+build. The AI can batch shell commands (\fIls\fR, \fIrpm -q\fR,
+\fIpkg-config\fR, \fBrpmbuild -bi --short-circuit\fR) into single tool
+calls and investigate and fix in the same round. The environment is
+re-created on the first call (this can take several minutes) and released
+before the next rebuild.
+Without this flag, the AI can still request the tool for a single fix
+attempt by marking its analysis with \fB[DEEP_ANALYZE]\fR.
 .TP
 .B \-\-prompt HINT, \-p HINT
 Additional hint to include in all analysis prompts sent to AI.
@@ -234,6 +238,17 @@ generated, instead of waiting on a spinner. With thinking-capable models
 other models the plain response streams as it is written. Tool calls are
 announced by name. The output goes to stderr, so stdout stays
 machine-parseable.
+.TP
+.B \-\-thinking\-level LEVEL
+Control how much reasoning the model spends per round \- the main cost
+driver when a model emits thousands of thinking tokens before a single
+tool call. \fIauto\fR (default) enables thinking for tool-calling
+rounds of thinking-capable models. \fIoff\fR disables it (Ollama
+\fBthink=false\fR, OpenAI \fBreasoning_effort=none\fR) and gives tool
+rounds a smaller output budget. \fIon\fR enables thinking. \fIlow\fR,
+\fImedium\fR and \fIhigh\fR request that thinking budget where the
+server supports it. An explicit \fB\-\-ai\-option think=...\fR always
+overrides the level.
 .SH ENVIRONMENT
 .TP
 .B AI_HOST

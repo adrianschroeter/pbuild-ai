@@ -110,6 +110,7 @@ def resolve_path(path_str, workspace_dir, for_write=False):
 TOOL_RESULT_LIMIT = 2000
 READ_RESULT_LIMIT = 16000
 GREP_RESULT_LIMIT = 8000
+BUILDROOT_RESULT_LIMIT = 12000
 _READ_TOOLS = ("read_file", "read_file_from_archive")
 _EDIT_TOOLS = ("edit_file", "apply_patch", "write_file")
 
@@ -119,6 +120,8 @@ def tool_result_limit(name):
         return READ_RESULT_LIMIT
     if name == "grep":
         return GREP_RESULT_LIMIT
+    if name == "run_in_buildroot":
+        return BUILDROOT_RESULT_LIMIT
     return TOOL_RESULT_LIMIT
 
 

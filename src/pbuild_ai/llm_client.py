@@ -84,6 +84,14 @@ def prune_messages(messages, keep_rounds=2):
 
 def _primary_arg(tool_name, tool_input):
     """Return the most informative argument of a tool call for log display."""
+    if tool_name == "run_in_buildroot":
+        cmds = tool_input.get("commands")
+        if not isinstance(cmds, list) and tool_input.get("command"):
+            cmds = [tool_input["command"]]
+        if isinstance(cmds, list) and cmds:
+            first = str(cmds[0]).strip()[:60]
+            return first + (f" (+{len(cmds) - 1})" if len(cmds) > 1 else "")
+        return ""
     for key in ("script_name", "filename", "pattern", "query", "path", "url",
                 "old_string", "content"):
         val = tool_input.get(key)
@@ -494,11 +502,15 @@ class _StreamAggregator:
 
 
 class LlmAnalyzer:
-    def __init__(self, host=None, model="default", debug=False, timeout=None, options=None, show_thinking=False):
+    def __init__(self, host=None, model="default", debug=False, timeout=None, options=None, show_thinking=False, thinking_level="auto"):
         self.host = (host or os.environ.get("AI_HOST") or os.environ.get("OLLAMA_HOST") or "http://localhost:11434").rstrip('/')
         self.model = model
         self.debug = debug
         self.show_thinking = show_thinking
+        # --thinking-level: auto | off | on | low | medium | high. Controls the
+        # Ollama 'think' field (bool or budget level) and the OpenAI
+        # 'reasoning_effort' parameter; an explicit --ai-option think=... wins.
+        self.thinking_level = thinking_level or "auto"
         self.timeout = timeout if timeout is not None else int(os.environ.get("AI_TIMEOUT", os.environ.get("OLLAMA_TIMEOUT", "900")))
         self.options = options or {}
         # Trust tool capability by default: pbuild-ai supplies the tools itself,
@@ -929,8 +941,10 @@ class LlmAnalyzer:
         # value wins. 16384 leaves room for thinking-capable models (qwen3.6) to
         # reason about the change AND still emit the tool call — 8192 was fully
         # consumed by the reasoning itself on big prompts, so _extract_tool_calls
-        # never saw a complete call.
-        _tool_budget = 16384
+        # never saw a complete call. With --thinking-level off/low the models
+        # spend no tokens on reasoning, so the smaller budget is enough.
+        _lvl = getattr(self, "thinking_level", "auto")
+        _tool_budget = 8192 if _lvl in ("off", "low") else 16384
         opts.setdefault("num_predict", (_tool_budget if tool_calling else self.max_tokens))
         # Thinking-capable models (e.g. qwen3.6) drift into prose replies and
         # skip tool calls when thinking is not explicitly enabled on Ollama,
@@ -943,18 +957,45 @@ class LlmAnalyzer:
                 _v = opts.pop(_k)
                 if think is None:
                     think = _v
-        if think is None and tool_calling and self._model_thinking_capable:
-            think = True
+        if think is None:
+            think = self._default_think(tool_calling)
         if think is not None and not (think and self._think_unsupported):
             payload["think"] = think
         if opts:
             payload["options"] = opts
         return payload
 
+    def _default_think(self, tool_calling):
+        """Default value for Ollama's 'think' field when the user set no
+        think/thinking option, derived from --thinking-level. Returns None to
+        omit the field. Explicit --ai-option think=... bypasses this entirely."""
+        lvl = getattr(self, "thinking_level", "auto")
+        if lvl == "auto":
+            # Historical default: thinking on for tool-calling rounds of
+            # models detected as thinking-capable.
+            return True if (tool_calling and self._model_thinking_capable) else None
+        # Explicit levels also apply to trusted models (Ollama's advertised
+        # capability tags are unreliable, so trust_tools treats them capable).
+        if not (self._model_thinking_capable or getattr(self, '_trust_tools', False)):
+            return None
+        if lvl == "off":
+            return False
+        if lvl == "on":
+            return True
+        # low|medium|high: thinking budget levels accepted by recent Ollama.
+        return lvl
+
     def _to_openai_options(self):
         """Map AI-style options to OpenAI API parameters."""
         opts = self.options.copy() if self.options else {}
         openai_params = {}
+        # --thinking-level maps to 'reasoning_effort' on OpenAI-compatible
+        # servers; 'auto'/'on' leave the server default untouched.
+        lvl = getattr(self, "thinking_level", "auto")
+        if lvl == "off":
+            openai_params["reasoning_effort"] = "none"
+        elif lvl in ("low", "medium", "high"):
+            openai_params["reasoning_effort"] = lvl
         # Direct mappings
         if "temperature" in opts:
             openai_params["temperature"] = opts["temperature"]
@@ -1601,7 +1642,7 @@ class LlmAnalyzer:
         print(f"[AI] finish: {text[:200]}", flush=True)
         return all_results
 
-    def call_with_tools(self, messages, tools, manager, workspace_dir=None, allow_tool_scripts=False, max_rounds=15, interactive=False, task="", file_versions=None, blocked_files=None):
+    def call_with_tools(self, messages, tools, manager, workspace_dir=None, allow_tool_scripts=False, max_rounds=15, interactive=False, task="", file_versions=None, blocked_files=None, buildroot_runner=None):
         # Human-readable task label shown in the [AI] spinner while a round runs.
         self._task = task or ""
         _base_task = task or ""
@@ -1968,7 +2009,7 @@ class LlmAnalyzer:
                     return self._finish_tool_loop(messages, _finish_args, all_results)
                 return all_results
 
-            round_results = execute_tool_calls(_filtered_calls, manager, workspace_dir or str(Path.cwd()), allow_tool_scripts, interactive=interactive, debug=self.debug)
+            round_results = execute_tool_calls(_filtered_calls, manager, workspace_dir or str(Path.cwd()), allow_tool_scripts, interactive=interactive, debug=self.debug, buildroot_runner=buildroot_runner)
             # Merge executed and skipped results in original round_calls order by index
             _merged_results = []
             for _ci, (name, inp) in enumerate(round_calls):

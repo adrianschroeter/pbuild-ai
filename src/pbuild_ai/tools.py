@@ -7,6 +7,7 @@ import subprocess
 import tarfile
 import urllib.request
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from pbuild_ai.diff_utils import show_diff
 from pbuild_ai.spinner import Spinner, GREEN
@@ -229,6 +230,13 @@ def format_tool_display(name, inp, r, debug):
         if not debug:
             return None
         return r[:500] + "..." if len(r) > 500 else r
+    if name == "run_in_buildroot":
+        # Outputs are long; show the command count and the first command.
+        _cmds = inp.get("commands") if isinstance(inp, dict) else None
+        if not isinstance(_cmds, list):
+            _cmds = [inp.get("command", "")] if isinstance(inp, dict) else []
+        _first = str(_cmds[0])[:100] if _cmds else "?"
+        return f"run_in_buildroot: {len(_cmds)} command(s): {_first}"
     if r.startswith("[Fetched ") or r.startswith("web_fetch: [Fetched "):
         return r.split("\n", 1)[0]
     return r[:500] + "..." if len(r) > 500 else r
@@ -713,6 +721,29 @@ FINISH_TOOL = {
     }
 }
 
+# Build-environment investigation tool. NOT part of build_tools_list: the fix
+# loop adds it only while a live BuildrootRunner is wired into
+# execute_tool_calls (deep analysis during --fix), since it can only work
+# against the build root of a failed build.
+RUN_IN_BUILDROOT_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "run_in_buildroot",
+        "description": "Run shell commands inside the RPM build environment where the last build of this package failed (same VM/chroot: source tree, installed BuildRequires, partial build results). The FIRST call re-creates the build environment and waits for the shell, which can take several minutes — use it only when the build log alone is not enough. Commands run sequentially in ONE persistent shell, so a cd in one command applies to the later ones. Batch 1-8 related commands into a single call instead of one call per command. Useful: ls/find under ~/rpmbuild/BUILD/ and ~/rpmbuild/SOURCES/, rpm -q, pkg-config --list-all, ldd; 'rpmbuild -bi --short-circuit ~/rpmbuild/SOURCES/<pkg>.spec' re-runs only %install and %files checking. Files changed in this shell are NOT part of the package — apply real fixes with edit_file/write_file in the workspace.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "commands": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Shell command lines to run in the build environment, in order (max 8 per call)"
+                }
+            },
+            "required": ["commands"]
+        }
+    }
+}
+
 
 def _extract_header(content):
     """Extract leading comment block (lines starting with '# ') and the rest of the content.
@@ -961,8 +992,88 @@ def _grep_matcher(pattern, regex, ignore_case):
             (_n in line.lower()) if _ic else (_n in line)), None
 
 
-def execute_tool_calls(tool_calls, manager, workspace_dir, allow_tool_scripts=False, interactive=False, debug=False):
-    """Execute tool calls returned by AI. Returns list of tool results."""
+# Independent read-only tools may run concurrently: they never change the
+# workspace, so a model that batches several of them into one round gets all
+# answers in the time of the slowest one. Everything that writes files,
+# executes scripts or talks to the user always runs strictly sequentially.
+_PARALLEL_SAFE_TOOLS = frozenset({
+    "read_file", "list_files", "grep", "web_fetch", "search_package",
+    "list_archive", "read_file_from_archive",
+})
+_MAX_PARALLEL = 8
+
+
+def _plan_tool_chunks(names):
+    """Split tool-call indices into execution chunks, covering the calls in
+    their original order.
+
+    Maximal runs of at least two consecutive read-only calls become one
+    parallel chunk; everything else is grouped into sequential chunks so the
+    engine keeps its cross-call state (e.g. _spec_dir tracking after a
+    write_file) within them."""
+    chunks = []
+    i = 0
+    n = len(names)
+    while i < n:
+        j = i
+        while j < n and names[j] in _PARALLEL_SAFE_TOOLS:
+            j += 1
+        if j - i > 1:
+            chunks.append((list(range(i, j)), True))
+            i = j
+            continue
+        # Sequential run: extend until the next parallel-eligible read run.
+        j = i + 1
+        while j < n:
+            if names[j] in _PARALLEL_SAFE_TOOLS:
+                k = j
+                while k < n and names[k] in _PARALLEL_SAFE_TOOLS:
+                    k += 1
+                if k - j > 1:
+                    break
+            j += 1
+        chunks.append((list(range(i, j)), False))
+        i = j
+    return chunks
+
+
+def execute_tool_calls(tool_calls, manager, workspace_dir, allow_tool_scripts=False, interactive=False, debug=False, buildroot_runner=None):
+    """Execute tool calls returned by AI. Returns list of tool results.
+
+    Independent read-only calls that the model batched into one round run
+    concurrently (up to _MAX_PARALLEL); state-changing calls always run alone,
+    in order. The returned results keep the order of tool_calls."""
+    results = [None] * len(tool_calls)
+    names = [name for name, _ in tool_calls]
+    for indices, parallel in _plan_tool_chunks(names):
+        if parallel:
+            with ThreadPoolExecutor(max_workers=min(_MAX_PARALLEL, len(indices))) as pool:
+                futures = {
+                    pool.submit(_execute_tool_calls_seq, [tool_calls[_i]], manager, workspace_dir,
+                                allow_tool_scripts, interactive, debug, buildroot_runner): _i
+                    for _i in indices}
+                for fut, _i in futures.items():
+                    try:
+                        _res = fut.result()
+                        results[_i] = _res[0] if _res else f"Error: {names[_i]} produced no result"
+                    except Exception as e:
+                        # Isolate a failing parallel call: its siblings and the
+                        # caller's index alignment must survive.
+                        results[_i] = f"Error executing {names[_i]}: {e}"
+        else:
+            seq_results = _execute_tool_calls_seq([tool_calls[_i] for _i in indices], manager,
+                                                  workspace_dir, allow_tool_scripts, interactive,
+                                                  debug, buildroot_runner)
+            for _k, _i in enumerate(indices):
+                results[_i] = (seq_results[_k] if _k < len(seq_results)
+                               else f"Error: {names[_i]} produced no result")
+    return results
+
+
+def _execute_tool_calls_seq(tool_calls, manager, workspace_dir, allow_tool_scripts=False, interactive=False, debug=False, buildroot_runner=None):
+    """Sequential tool engine — the single source of tool semantics. Must not
+    be called concurrently for calls that share state; the execute_tool_calls
+    wrapper only ever runs independent read-only calls in parallel."""
     results = []
     workspace = Path(workspace_dir).resolve()
     _spec_dir = workspace  # tracks spec directory for subsequent lookups
@@ -1797,6 +1908,25 @@ def execute_tool_calls(tool_calls, manager, workspace_dir, allow_tool_scripts=Fa
                     results.append(f"Error reading from archive: {e}")
             else:
                 results.append(f"Error: Unsupported archive format: {archive_path}")
+        elif tool_name == "run_in_buildroot":
+            if buildroot_runner is None:
+                results.append("Error: run_in_buildroot is not available in this mode — "
+                               "the build environment shell is only provided during a "
+                               "--fix run with deep analysis enabled.")
+                continue
+            _cmds = tool_input.get("commands")
+            if _cmds is None and tool_input.get("command"):
+                _cmds = [tool_input["command"]]
+            if isinstance(_cmds, str):
+                _cmds = [_cmds]
+            if not isinstance(_cmds, list) or not _cmds:
+                results.append("Error: run_in_buildroot: 'commands' must be a non-empty "
+                               "list of shell command strings.")
+                continue
+            try:
+                results.append(buildroot_runner.run([str(c) for c in _cmds[:8]]))
+            except Exception as e:
+                results.append(f"Error: run_in_buildroot: {e}")
         else:
             results.append(f"Error: Unknown tool '{tool_name}'")
     return results

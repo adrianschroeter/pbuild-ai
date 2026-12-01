@@ -260,6 +260,8 @@ Follow these rules:
 9. Do NOT use HTML or markdown formatting in your text responses — use plain text only. No <b>, <a>, <pre>, or any other tags.
 10. pbuild-ai adds a "[WORKSPACE STATUS]" message before every round listing the files, source archives and already-read sources of the workspace — trust it, do not download or read what it already lists.
 11. The run only succeeds once a .spec file exists in the workspace root. When a status message tells you to write the spec, write it immediately with what you know and mark the open points with '# TODO' comments.
+12. You may return MULTIPLE tool calls in a single reply. Batch every independent call (web_fetch, search_package, read_file, grep, list_archive, list_files, download_file) into one round instead of one call per round; only run a call after an earlier one's result when it genuinely depends on that result.
+13. During tool-calling rounds keep your text reply empty or one short sentence — the tool calls are the answer; do not narrate your reasoning.
 
 AGENTS.md instructions (follow these):
 {ctx.full_context or 'No AGENTS.md'}"""
