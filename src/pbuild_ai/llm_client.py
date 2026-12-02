@@ -15,13 +15,16 @@
 
 import difflib
 import hashlib
+import ipaddress
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from pbuild_ai.spinner import Spinner, AI_COLOR, _color
@@ -501,9 +504,52 @@ class _StreamAggregator:
         return self.finish(is_chat)
 
 
+def _rewrite_host_to_ip(url):
+    """Rewrite the hostname of a plain-HTTP AI server URL to its resolved
+    address. llama.cpp-style servers enable DNS rebinding protection and
+    reject requests whose Host header is a name (403 'disallowed Host
+    header'), so the name is resolved once at startup and the IP is used
+    for everything. URLs that already carry an IP literal, a loopback name
+    or https (an IP would break certificate verification) are returned
+    unchanged, as is a name that does not resolve."""
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return url
+    if parsed.scheme != "http" or not parsed.hostname:
+        return url
+    host = parsed.hostname
+    if host == "localhost" or host.endswith(".localhost"):
+        return url
+    try:
+        # An IP literal needs no rewrite; urlsplit strips the brackets of
+        # IPv6 hosts, so ip_address() sees the bare form.
+        ipaddress.ip_address(host)
+        return url
+    except ValueError:
+        pass
+    try:
+        port = parsed.port
+    except ValueError:
+        return url
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except (OSError, UnicodeError):
+        return url
+    if not infos:
+        return url
+    ip = infos[0][4][0]
+    # Keep port, userinfo, path, query and fragment as given.
+    userinfo, at, _ = parsed.netloc.rpartition("@")
+    netloc = f"{userinfo}{at}{f'[{ip}]' if ':' in ip else ip}"
+    if port is not None:
+        netloc += f":{port}"
+    return urllib.parse.urlunsplit(parsed._replace(netloc=netloc))
+
+
 class LlmAnalyzer:
     def __init__(self, host=None, model="default", debug=False, timeout=None, options=None, show_thinking=False, thinking_level="auto"):
-        self.host = (host or os.environ.get("AI_HOST") or os.environ.get("OLLAMA_HOST") or "http://localhost:11434").rstrip('/')
+        self.host = _rewrite_host_to_ip((host or os.environ.get("AI_HOST") or os.environ.get("OLLAMA_HOST") or "http://localhost:11434").rstrip('/'))
         self.model = model
         self.debug = debug
         self.show_thinking = show_thinking
