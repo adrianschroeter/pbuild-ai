@@ -21,6 +21,7 @@ import time
 import signal
 from pathlib import Path
 
+from pbuild_ai.obs import public_api_base
 from pbuild_ai.spinner import Spinner, YELLOW
 
 
@@ -282,7 +283,13 @@ class RpmSourceManager:
                     self.osc_project = project
                     self.osc_repository = repository
                     self.osc_mode = True
-                    print(f"[OSC] Building against {self.osc_apiurl} project '{project}' repo '{repository}'")
+        if self.obs_url:
+            self.obs_url = public_api_base(self.obs_url)
+        elif self.osc_mode:
+            self.osc_apiurl = public_api_base(self.osc_apiurl)
+        if self.osc_mode:
+            print(f"[OSC] Building against {self.osc_apiurl} project "
+                  f"'{self.osc_project}' repo '{self.osc_repository}'")
         if self.obs_url:
             print(f"[INFO] Using --obs {self.obs_url} for pbuild (overrides osc checkout URL).")
         self.root_dir = root_dir

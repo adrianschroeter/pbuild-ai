@@ -122,6 +122,16 @@ an osc checkout's `.osc/_apiurl`. Without a `--dist`/`--preset`,
 `--obs` uses the osc checkout's project/repository (or `tumbleweed` as
 fallback) to complete the `--dist obs://project/repo` argument.
 
+pbuild fetches OBS data without authentication. When no osc credentials
+are configured for the API URL (no non-empty `user`, `pass`,
+`credential_handler` or `sslcert` in its `oscrc` section and no
+`credential_handler` in `[general]`), pbuild-ai probes the server's
+anonymously readable configuration at `<apiurl>/public/configuration`;
+when it reports `<anonymous>on</anonymous>`, the API base automatically
+becomes `<apiurl>/public`, the read-only anonymous interface — both for
+the URL given here and for the one detected from an osc checkout. A URL
+that already ends in `/public` is used as given.
+
 ### `-M FLAVOR`, `--flavor FLAVOR`
 
 Build only the defined flavor of the package source. The value is

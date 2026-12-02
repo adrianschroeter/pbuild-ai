@@ -193,7 +193,9 @@ def _abort_fatal_pbuild_error(reason_line: str, ai=None, manager=None,
     print("\n[FATAL] pbuild failed before the build phase started (no build log):", flush=True)
     print(f"  {reason_line}", flush=True)
     print("[HINT] pbuild requests OBS project metadata anonymously — oscrc credentials are NOT "
-          "used for --obs downloads. The project is private or does not exist (OBS answers 401 "
+          "used for --obs downloads. Without credentials pbuild-ai already switches to the "
+          "anonymous interface '<apiurl>/public' when the server's /configuration reports "
+          "<anonymous>on</anonymous>. The project is private or does not exist (OBS answers 401 "
           "for both). Check the project name, or make it public, or use a public --obs instance. "
           "Aborting without AI analysis.", flush=True)
     if ai is not None and program_start is not None:
@@ -739,8 +741,12 @@ def _forge_urls_from_service_files(spec_dir):
 
 
 def _public_obs_get(apiurl, path):
-    """GET a path below the public OBS API ('' on any failure)."""
-    url = f'{str(apiurl).rstrip("/")}/public/{path.lstrip("/")}'
+    """GET a path below the public OBS API ('' on any failure). An apiurl
+    already pointing at /public (anonymous mode) is used as-is."""
+    base = str(apiurl).rstrip('/')
+    if not base.lower().endswith('/public'):
+        base += '/public'
+    url = f'{base}/{path.lstrip("/")}'
     safe, _ = is_safe_url(url)
     if not safe:
         return ''

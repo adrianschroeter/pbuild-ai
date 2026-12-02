@@ -6,6 +6,7 @@ import sys
 import tempfile
 import types
 import unittest
+from unittest.mock import patch
 
 # Mock yaml before any pbuild_ai import
 _yaml = types.ModuleType('yaml')
@@ -16,7 +17,13 @@ SRC_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
+from pbuild_ai import workspace as pw
 from pbuild_ai.workspace import RpmSourceManager
+
+# Anonymous /public probing is covered in test_obs_public_api.py; keep these
+# tests offline.
+_public_patcher = patch.object(pw, "public_api_base", side_effect=lambda url, **kw: url)
+_public_patcher.start()
 
 
 def _make_osc(base, project, repos_lines, apiurl=None):
@@ -137,6 +144,10 @@ class TestTargetArgs(unittest.TestCase):
                              ["--obs", "https://other.api", "--dist", "tumbleweed"])
             self.assertEqual(mgr._target_args(None, None, "tumbleweed", False),
                              ["--obs", "https://other.api"])
+
+
+def tearDownModule():
+    _public_patcher.stop()
 
 
 if __name__ == "__main__":

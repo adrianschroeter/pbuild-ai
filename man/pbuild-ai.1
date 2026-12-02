@@ -177,7 +177,12 @@ detected from an osc checkout's \fI.osc/\fR directory.
 .B \-\-obs URL
 OBS API URL to build against (passed as \fB\-\-obs\fR to pbuild,
 e.g. \fBhttps://api.opensuse.org\fR). Overrides the API URL read from
-an osc checkout's \fI.osc/_apiurl\fR.
+an osc checkout's \fI.osc/_apiurl\fR. Without osc credentials for the
+URL, pbuild-ai probes the anonymously readable
+\fI<apiurl>/public/configuration\fR and switches the API base to
+\fB<apiurl>/public\fR when it reports \fB<anonymous>on</anonymous>\fR;
+this also applies to the API URL detected from an osc checkout. URLs
+already ending in \fI/public\fR are used as given.
 .TP
 .B \-\-flavor, \-M FLAVOR
 Build only the given flavor of the package source (passed as
