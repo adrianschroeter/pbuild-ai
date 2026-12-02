@@ -17,8 +17,12 @@ import tempfile
 import textwrap
 import types
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 SRC_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
+
+API = "https://api.test.example"
 
 _401_OUTPUT = (
     "STDOUT (last 100 lines):\n"
@@ -146,6 +150,161 @@ class TestFixLoopAbortsOnFatal(unittest.TestCase):
         # No doomed --clean retry and no AI analysis: abort right after build 1.
         self.assertEqual(fields["builds"], "1", out)
         self.assertEqual(fields["analyses"], "0", out)
+
+
+class TestPublicApi401Base(unittest.TestCase):
+    """_public_api_401_base picks the /public retry target: only when osc
+    credentials kept the plain base and the server has anonymous access
+    on; every other fatal 401 stays fatal right away."""
+
+    def setUp(self):
+        _yaml = types.ModuleType('yaml')
+        _yaml.YAMLError = Exception
+        sys.modules.setdefault('yaml', _yaml)
+        if SRC_DIR not in sys.path:
+            sys.path.insert(0, SRC_DIR)
+        from pbuild_ai import pbuild_ai as pa
+        self.pa = pa
+        # start/stop these exact patchers: patch.stopall() would also kill
+        # module-level patchers of other test modules (test_osc_target).
+        creds = patch.object(pa.obs_api, "osc_credentials_for", return_value=True)
+        anon = patch.object(pa.obs_api, "anonymous_enabled", return_value=True)
+        creds.start()
+        anon.start()
+        self.addCleanup(creds.stop)
+        self.addCleanup(anon.stop)
+
+    def _mgr(self, **kw):
+        base = dict(obs_url=None, osc_apiurl=API, osc_mode=True)
+        base.update(kw)
+        return SimpleNamespace(**base)
+
+    def test_credentialed_osc_base_gets_public(self):
+        self.assertEqual(self.pa._public_api_401_base(self._mgr()),
+                         API + "/public")
+
+    def test_obs_url_preferred(self):
+        mgr = self._mgr(obs_url="https://other.test.example")
+        self.assertEqual(self.pa._public_api_401_base(mgr),
+                         "https://other.test.example/public")
+
+    def test_no_credentials_no_retry(self):
+        with patch.object(self.pa.obs_api, "osc_credentials_for",
+                          return_value=False):
+            self.assertEqual(self.pa._public_api_401_base(self._mgr()), "")
+
+    def test_anonymous_off_no_retry(self):
+        with patch.object(self.pa.obs_api, "anonymous_enabled",
+                          return_value=False):
+            self.assertEqual(self.pa._public_api_401_base(self._mgr()), "")
+
+    def test_already_public_no_retry(self):
+        mgr = self._mgr(obs_url=API + "/public")
+        self.assertEqual(self.pa._public_api_401_base(mgr), "")
+
+    def test_no_obs_base_no_retry(self):
+        self.assertEqual(self.pa._public_api_401_base(self._mgr(osc_mode=False)), "")
+
+
+class TestPublicApiRetryBeforeAbort(unittest.TestCase):
+    """With osc credentials the authenticated base is kept at startup; on a
+    fatal 401 the same build must run once more through the server's
+    /public interface, and only abort when that fails the same way."""
+
+    def test_401_retries_once_via_public(self):
+        script = textwrap.dedent(f"""\
+        import sys, os, types, tempfile
+        from pathlib import Path
+        from unittest.mock import patch as _patch
+
+        _yaml = types.ModuleType('yaml')
+        _yaml.YAMLError = Exception
+        sys.modules['yaml'] = _yaml
+
+        tmpdir = tempfile.mkdtemp(prefix="pbuild_public_retry_e2e_")
+        (Path(tmpdir) / "testpkg.spec").write_text(
+            "Name: testpkg\\nVersion: 1.0\\n\\n%description\\nTest.\\n"
+        )
+        osc = Path(tmpdir) / ".osc"
+        osc.mkdir()
+        (osc / "_project").write_text("home:foo:16\\n")
+        (osc / "_build_repositories").write_text("standard x86_64\\n")
+        (osc / "_apiurl").write_text({API!r} + "\\n")
+
+        sys.path.insert(0, {SRC_DIR!r})
+        sys.argv = ["pbuild-ai", "--fix", "--max-fix-attempts", "3", tmpdir]
+
+        from pbuild_ai.workspace import RpmSourceManager as _RSM
+        from pbuild_ai.llm_client import LlmAnalyzer as _OA
+        from pbuild_ai import obs as _obs
+        import io as _io
+
+        build_out = {(_401_OUTPUT)!r}
+        api = {API!r}
+
+        managers = []
+        real_init = _RSM.__init__
+        def spy_init(self, *a, **k):
+            real_init(self, *a, **k)
+            managers.append(self)
+
+        bases = []
+        def fake_build(*a, **k):
+            m = managers[0]
+            bases.append(m.obs_url or m.osc_apiurl)
+            return False, build_out
+
+        exit_code = 0
+        try:
+            with _patch.object(_RSM, '__init__', spy_init):
+             with _patch.object(_RSM, 'run_orphan_build', side_effect=fake_build):
+                with _patch.object(_RSM, 'get_build_log',
+                                   return_value=(None, "No build log found in _build.x86_64")):
+                    with _patch.object(_obs, 'osc_credentials_for', return_value=True):
+                        with _patch.object(_obs.urllib.request, 'urlopen',
+                                           return_value=_io.BytesIO(
+                                               b'<configuration><anonymous>on</anonymous>'
+                                               b'</configuration>')):
+                            with _patch.object(_OA, 'analyze', return_value="x"):
+                                with _patch.object(_OA, 'call_with_tools', return_value=[]):
+                                    with _patch.object(_OA, 'print_stats'):
+                                        with _patch.object(_OA, '_write_analysis_file'):
+                                            import pbuild_ai.pbuild_ai
+                                            try:
+                                                pbuild_ai.pbuild_ai.main()
+                                            except SystemExit as e:
+                                                exit_code = e.code
+        finally:
+            print(f"RESULT exit={{exit_code}} bases={{'|'.join(str(b) for b in bases)}}")
+            import shutil
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            sys.exit(exit_code)
+        """)
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as f:
+            f.write(script)
+            tmpfile = f.name
+        try:
+            result = subprocess.run(
+                [sys.executable, tmpfile],
+                capture_output=True, text=True, timeout=120,
+                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+            )
+        finally:
+            os.unlink(tmpfile)
+        out = result.stdout + result.stderr
+        result_line = [l for l in out.splitlines() if l.startswith("RESULT")]
+        self.assertTrue(result_line, out)
+        fields = dict(p.split("=") for p in result_line[0].split()[1:])
+        # Startup notice that the credentials keep the authenticated base.
+        self.assertIn("keeping the authenticated API base", out)
+        # One retry through /public, same build, then the abort.
+        self.assertIn("[RETRY] 401 on the authenticated base", out)
+        self.assertIn(API + "/public", out)
+        self.assertEqual(fields["bases"], API + "|" + API + "/public", out)
+        self.assertEqual(fields["exit"], "1", out)
+        self.assertIn("[FATAL] pbuild failed before the build phase started", out)
+        self.assertIn("failed the same way — the project is private", out)
+        self.assertIn("never reveals private content", out)
 
 
 if __name__ == "__main__":

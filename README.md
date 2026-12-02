@@ -130,7 +130,12 @@ anonymously readable configuration at `<apiurl>/public/configuration`;
 when it reports `<anonymous>on</anonymous>`, the API base automatically
 becomes `<apiurl>/public`, the read-only anonymous interface — both for
 the URL given here and for the one detected from an osc checkout. A URL
-that already ends in `/public` is used as given.
+that already ends in `/public` is used as given. With credentials the
+authenticated base is kept and a notice is printed. Since pbuild always
+downloads anonymously, a 401 on such a kept base triggers one retry of
+the build through `<apiurl>/public` when the server reports anonymous
+access; if that fails the same way, the project is private or does not
+exist and pbuild-ai aborts.
 
 ### `-M FLAVOR`, `--flavor FLAVOR`
 

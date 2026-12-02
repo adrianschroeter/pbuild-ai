@@ -36,6 +36,10 @@ from pbuild_ai.network import is_safe_url
 # apiurl -> anonymous access on/off, so one run probes a server at most once.
 _anonymous_cache = {}
 
+# apiurl -> osc credentials configured, same rationale; only used when
+# public_api_base() is called with the default home/env (production path).
+_credentials_cache = {}
+
 _ANONYMOUS_ON_RE = re.compile(r"<anonymous>\s*on\s*</anonymous>", re.IGNORECASE)
 
 
@@ -104,19 +108,33 @@ def anonymous_enabled(apiurl):
 
 
 def reset_anonymous_cache():
-    """Forget cached probe results (used by tests)."""
+    """Forget cached probe and credential results (used by tests)."""
     _anonymous_cache.clear()
+    _credentials_cache.clear()
 
 
 def public_api_base(apiurl, home=None, env=None):
     """The OBS API base to use for *apiurl*: unchanged when osc credentials
     exist for it, when it already is a ``/public`` URL, or when the server
     does not report anonymous access on; else ``<apiurl>/public``, the
-    anonymous read-only interface."""
+    anonymous read-only interface.  With credentials kept in place the
+    caller is notified: pbuild downloads anonymously either way, so the
+    authenticated base gains it nothing for public content and private
+    projects stay invisible on every interface."""
     apiurl = str(apiurl).rstrip("/")
     if not apiurl or apiurl.lower().endswith("/public"):
         return apiurl
-    if osc_credentials_for(apiurl, home=home, env=env):
+    cacheable = home is None and env is None
+    if cacheable and apiurl in _credentials_cache:
+        has_credentials = _credentials_cache[apiurl]
+    else:
+        has_credentials = osc_credentials_for(apiurl, home=home, env=env)
+        if cacheable:
+            _credentials_cache[apiurl] = has_credentials
+    if has_credentials:
+        print(f"[OBS] osc credentials configured for {apiurl} — keeping the "
+              f"authenticated API base. Note that pbuild itself downloads "
+              f"anonymously, so private projects stay invisible to it.")
         return apiurl
     if not anonymous_enabled(apiurl):
         return apiurl

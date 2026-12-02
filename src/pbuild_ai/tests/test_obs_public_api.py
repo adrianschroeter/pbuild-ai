@@ -2,6 +2,7 @@
 base becomes '<apiurl>/public' when the server's anonymously readable
 /public/configuration reports <anonymous>on</anonymous>."""
 
+import contextlib
 import io
 import os
 import sys
@@ -49,6 +50,7 @@ class ObsNetworkTest(unittest.TestCase):
 
     def setUp(self):
         obs.reset_anonymous_cache()
+        self.addCleanup(obs.reset_anonymous_cache)
         self.empty_home = tempfile.TemporaryDirectory()
         self.addCleanup(self.empty_home.cleanup)
         self.home = self.empty_home.name
@@ -174,6 +176,35 @@ class TestPublicApiBase(ObsNetworkTest):
         with patch.object(obs.urllib.request, "urlopen", side_effect=OSError("timeout")):
             base = obs.public_api_base(API, home=self.home, env=self.env)
         self.assertEqual(base, API)
+
+    def _with_credentials(self):
+        with open(os.path.join(self.home, ".oscrc"), "w") as f:
+            f.write("[https://api.test.example]\nuser = me\npass = secret\n")
+
+    def test_credentials_note_printed(self):
+        self._with_credentials()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), self._mock_urlopen(CONFIG_ON):
+            base = obs.public_api_base(API, home=self.home, env=self.env)
+        self.assertEqual(base, API)
+        note = buf.getvalue()
+        self.assertIn("osc credentials configured", note)
+        self.assertIn("keeping the authenticated API base", note)
+        self.assertIn("downloads", note)
+
+    def test_credentials_checked_once_per_apiurl(self):
+        with patch.object(obs, "osc_credentials_for", return_value=True) as m:
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(obs.public_api_base(API), API)
+                self.assertEqual(obs.public_api_base(API + "/"), API)
+        self.assertEqual(m.call_count, 1)
+
+    def test_explicit_home_bypasses_credentials_cache(self):
+        with patch.object(obs, "osc_credentials_for", return_value=True) as m:
+            with contextlib.redirect_stdout(io.StringIO()):
+                obs.public_api_base(API, home=self.home, env=self.env)
+                obs.public_api_base(API, home=self.home, env=self.env)
+        self.assertEqual(m.call_count, 2)
 
 
 class TestPublicObsGet(ObsNetworkTest):

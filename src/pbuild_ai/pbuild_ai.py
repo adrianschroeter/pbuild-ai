@@ -27,6 +27,7 @@ import difflib
 import datetime
 import signal
 from pathlib import Path
+from pbuild_ai import obs as obs_api
 from pbuild_ai.spinner import _color, AI_COLOR
 
 if __name__ == "__main__" and not __package__:
@@ -187,17 +188,45 @@ def _fatal_pbuild_reason(build_out: str) -> str:
             return _line.strip()
     return ""
 
+def _public_api_401_base(manager) -> str:
+    """Return the anonymous /public API base to retry a fatal pbuild auth
+    failure on, or an empty string when no retry applies.
+
+    public_api_base() keeps the plain API URL when osc credentials exist
+    for the server — but pbuild downloads anonymously either way, so that
+    401 can still succeed on the /public interface of a server with
+    anonymous access on. Without credentials the base was already switched
+    at startup, so a retry there never applies. Private or non-existent
+    projects fail on /public the same way; the caller aborts then."""
+    base = manager.obs_url or (manager.osc_apiurl
+                               if getattr(manager, "osc_mode", False) else "")
+    base = str(base).rstrip("/")
+    if not base or base.lower().endswith("/public"):
+        return ""
+    if not obs_api.osc_credentials_for(base):
+        return ""
+    if not obs_api.anonymous_enabled(base):
+        return ""
+    return base + "/public"
+
+
 def _abort_fatal_pbuild_error(reason_line: str, ai=None, manager=None,
-                              program_start=None, skill_manager=None):
+                              program_start=None, skill_manager=None,
+                              extra_note: str = ""):
     """Report a pbuild-level auth failure that prevented the build phase and abort."""
     print("\n[FATAL] pbuild failed before the build phase started (no build log):", flush=True)
     print(f"  {reason_line}", flush=True)
     print("[HINT] pbuild requests OBS project metadata anonymously — oscrc credentials are NOT "
-          "used for --obs downloads. Without credentials pbuild-ai already switches to the "
-          "anonymous interface '<apiurl>/public' when the server's /configuration reports "
-          "<anonymous>on</anonymous>. The project is private or does not exist (OBS answers 401 "
-          "for both). Check the project name, or make it public, or use a public --obs instance. "
-          "Aborting without AI analysis.", flush=True)
+          "used for --obs downloads. When no osc credentials are configured for the server, "
+          "pbuild-ai switches to the anonymous interface '<apiurl>/public' if its "
+          "/public/configuration reports <anonymous>on</anonymous>; with credentials "
+          "configured the authenticated base is kept on purpose, but the download stays "
+          "anonymous either way. The project is private or does not exist (OBS answers 401 "
+          "for both) — /public never reveals private content. Check the project name "
+          "(osc meta prj <project> on an authenticated machine), make it public, or use a "
+          "public --obs instance. Aborting without AI analysis.", flush=True)
+    if extra_note:
+        print(f"[HINT] {extra_note}", flush=True)
     if ai is not None and program_start is not None:
         try:
             ai.print_stats(manager, program_start, skill_manager)
@@ -1268,8 +1297,28 @@ def _run_build_guard(spec, manager, ai, full_context, error_prompt, ctx, program
             if not build_success and build_out:
                 _fatal_reason = _fatal_pbuild_reason(build_out)
                 if _fatal_reason and not manager.get_build_log(package_name=spec.stem)[0]:
-                    _abort_fatal_pbuild_error(_fatal_reason, ai=ai, manager=manager,
-                                              program_start=program_start)
+                    # Credentials in oscrc keep the authenticated API base,
+                    # but pbuild downloads anonymously anyway — give the
+                    # server's /public interface one try before aborting.
+                    _public_base = _public_api_401_base(manager)
+                    if not _public_base:
+                        _abort_fatal_pbuild_error(_fatal_reason, ai=ai, manager=manager,
+                                                  program_start=program_start)
+                    print(f"[RETRY] 401 on the authenticated base — retrying once via "
+                          f"the anonymous interface {_public_base}.")
+                    manager.obs_url = _public_base
+                    if PACKAGE_FILTER or PROJECT_MODE:
+                        build_success, build_out = manager.run_project_build(package_name, preset=PRESET, dist=_DIST, stream_output=SHOW_BUILDLOG)
+                    else:
+                        build_success, build_out = manager.run_orphan_build(preset=PRESET, dist=_DIST, stream_output=SHOW_BUILDLOG)
+                    if build_success:
+                        print(f"\n[OK] Build for {spec.name} succeeded via {_public_base}.")
+                    elif _fatal_pbuild_reason(build_out) and not manager.get_build_log(package_name=spec.stem)[0]:
+                        _abort_fatal_pbuild_error(_fatal_pbuild_reason(build_out), ai=ai,
+                                                  manager=manager, program_start=program_start,
+                                                  extra_note=f"The anonymous retry via {_public_base} "
+                                                             "failed the same way — the project is "
+                                                             "private or does not exist.")
 
             INCOMPLETE_SETUP_MSG = "It seems that there was an incomplete setup of /"
             if not build_success and INCOMPLETE_SETUP_MSG in build_out:

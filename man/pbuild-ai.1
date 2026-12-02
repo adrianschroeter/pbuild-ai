@@ -182,7 +182,11 @@ URL, pbuild-ai probes the anonymously readable
 \fI<apiurl>/public/configuration\fR and switches the API base to
 \fB<apiurl>/public\fR when it reports \fB<anonymous>on</anonymous>\fR;
 this also applies to the API URL detected from an osc checkout. URLs
-already ending in \fI/public\fR are used as given.
+already ending in \fI/public\fR are used as given. With credentials the
+authenticated base is kept; since pbuild always downloads anonymously, a
+401 on that base retries the build once through \fB<apiurl>/public\fR
+when the server reports anonymous access, and aborts when that fails the
+same way.
 .TP
 .B \-\-flavor, \-M FLAVOR
 Build only the given flavor of the package source (passed as
