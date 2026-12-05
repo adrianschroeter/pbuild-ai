@@ -506,12 +506,11 @@ class _StreamAggregator:
 
 def _rewrite_host_to_ip(url):
     """Rewrite the hostname of a plain-HTTP AI server URL to its resolved
-    address. llama.cpp-style servers enable DNS rebinding protection and
-    reject requests whose Host header is a name (403 'disallowed Host
-    header'), so the name is resolved once at startup and the IP is used
-    for everything. URLs that already carry an IP literal, a loopback name
-    or https (an IP would break certificate verification) are returned
-    unchanged, as is a name that does not resolve."""
+    address, preferring IPv4. Used as a fallback when the server rejects a
+    name in the Host header (llama.cpp-style DNS rebinding protection, 403
+    'disallowed Host header'). URLs that already carry an IP literal, a
+    loopback name or https (an IP would break certificate verification) are
+    returned unchanged, as is a name that does not resolve."""
     try:
         parsed = urllib.parse.urlsplit(url)
     except ValueError:
@@ -538,7 +537,10 @@ def _rewrite_host_to_ip(url):
         return url
     if not infos:
         return url
-    ip = infos[0][4][0]
+    # IPv4 first: an IPv6 record does not help when the server only listens
+    # on v4, which is the common case for local AI servers.
+    ipv4 = [i for i in infos if i[0] == socket.AF_INET]
+    ip = (ipv4 or infos)[0][4][0]
     # Keep port, userinfo, path, query and fragment as given.
     userinfo, at, _ = parsed.netloc.rpartition("@")
     netloc = f"{userinfo}{at}{f'[{ip}]' if ':' in ip else ip}"
@@ -547,9 +549,28 @@ def _rewrite_host_to_ip(url):
     return urllib.parse.urlunsplit(parsed._replace(netloc=netloc))
 
 
+def _ip_host_variant(url):
+    """The IP form of *url*'s host, or '' when *url* needs no rewrite."""
+    rewritten = _rewrite_host_to_ip(url)
+    return "" if rewritten == url else rewritten
+
+
+def _env_flag(name):
+    """True when the environment variable is set to a truthy value."""
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _is_host_header_rejection(error):
+    """True for an HTTP 403 that complains about the Host header (llama.cpp
+    answers 'disallowed Host header' when DNS rebinding protection rejects a
+    name but would accept the IP)."""
+    message = str(error)
+    return "403" in message and "host" in message.lower()
+
+
 class LlmAnalyzer:
     def __init__(self, host=None, model="default", debug=False, timeout=None, options=None, show_thinking=False, thinking_level="auto"):
-        self.host = _rewrite_host_to_ip((host or os.environ.get("AI_HOST") or os.environ.get("OLLAMA_HOST") or "http://localhost:11434").rstrip('/'))
+        self.host = (host or os.environ.get("AI_HOST") or os.environ.get("OLLAMA_HOST") or "http://localhost:11434").rstrip('/')
         self.model = model
         self.debug = debug
         self.show_thinking = show_thinking
@@ -579,34 +600,22 @@ class LlmAnalyzer:
         # Create opener early for Ollama detection
         self._opener = urllib.request.build_opener()
         self._opener.addheaders = [('Connection', 'keep-alive')]
+        # Connecting by IP is only a fallback: the configured name stays the
+        # primary address (name-based vhosts and proxies keep working), and
+        # the resolved IP is used when the server rejects the Host header.
+        # AI_KEEP_HOST=1 disables the fallback entirely.
+        self._keep_host = _env_flag("AI_KEEP_HOST")
+        self._host_is_ip = False
+        self._ip_host = None
 
-        # Detect OpenAI-compatible mode
-        _raw_host = self.host
-        self._is_ollama = False
+        # Detect OpenAI-compatible mode; fall back to the IP form of the host
+        # when neither API answers by name.
         self._probed_context = None
-        if '/v1' in _raw_host:
-            # Explicit /v1 in URL → OpenAI mode
-            self._openai_mode = True
-            _base_host = _raw_host.replace('/v1', '').rstrip('/')
-        else:
-            _base_host = _raw_host.rstrip('/')
-            # Auto-detect Ollama → use native API (supports tools + num_ctx)
-            self._is_ollama = self._detect_ollama(_base_host)
-            if not self._is_ollama:
-                # Not Ollama → probe /v1/models so plain OpenAI-compatible
-                # server URLs (without the /v1 suffix) work as well.
-                self._openai_mode = self._detect_openai(_base_host)
-            else:
-                self._openai_mode = False
-
-        if self._openai_mode:
-            self._base_host = _base_host
-            self.api_url = f"{_base_host}/v1/chat/completions"
-            self.chat_api_url = f"{_base_host}/v1/chat/completions"
-        else:
-            self._base_host = _raw_host.rstrip('/')
-            self.api_url = f"{_raw_host}/api/generate"
-            self.chat_api_url = f"{_raw_host}/api/chat"
+        if not self._detect_server():
+            _ip = self._ip_host_variant()
+            if _ip and self._detect_server(_ip):
+                self._switch_host(_ip, "probe")
+        self._set_endpoints()
         self._context = None
         self._chat_context = None
         self.last_text_response = ""
@@ -642,6 +651,79 @@ class LlmAnalyzer:
             _ctx = self._fetch_default_num_ctx()
             if _ctx:
                 self.max_tokens = _ctx
+
+    def _detect_server(self, host=None):
+        """Identify the server API at *host* (default: the configured host).
+
+        An explicit /v1 URL means OpenAI mode. Otherwise Ollama's /api/version
+        is probed first (native API with tools and num_ctx), then /v1/models
+        so plain OpenAI-compatible server URLs work as well. Returns True
+        when an API was identified; the flags keep the last result."""
+        host = host or self.host
+        self._is_ollama = False
+        self._openai_mode = False
+        if '/v1' in host:
+            # Explicit /v1 in URL → OpenAI mode
+            self._openai_mode = True
+            return True
+        _base_host = host.rstrip('/')
+        if self._detect_ollama(_base_host):
+            return True
+        self._openai_mode = self._detect_openai(_base_host)
+        return self._openai_mode
+
+    def _set_endpoints(self):
+        """(Re)compute the base URL and the API endpoints for the current
+        host and detected mode."""
+        if self._openai_mode:
+            _base_host = (self.host.replace('/v1', '').rstrip('/')
+                          if '/v1' in self.host else self.host.rstrip('/'))
+            self._base_host = _base_host
+            self.api_url = f"{_base_host}/v1/chat/completions"
+            self.chat_api_url = self.api_url
+        else:
+            self._base_host = self.host.rstrip('/')
+            self.api_url = f"{self._base_host}/api/generate"
+            self.chat_api_url = f"{self._base_host}/api/chat"
+
+    def _ip_host_variant(self):
+        """The resolved-IP form of the configured host ('' when none is
+        possible or the fallback is disabled). Resolved once, lazily."""
+        if self._ip_host is None:
+            self._ip_host = ("" if self._keep_host or self._host_is_ip
+                             else _ip_host_variant(self.host))
+        return self._ip_host
+
+    def _switch_host(self, host, reason=""):
+        """Use *host* instead of the configured one and recompute endpoints."""
+        old = self.host
+        self.host = host
+        self._host_is_ip = True
+        self._set_endpoints()
+        if reason == "host":
+            why = " (the server rejected the Host header)"
+        elif reason == "probe":
+            why = " (the server did not answer by name)"
+        else:
+            why = ""
+        print(f"[AI] Using {host} for AI server {old}{why}. "
+              f"Set AI_KEEP_HOST=1 to keep the name.", flush=True)
+
+    def _failover_url(self, url):
+        """URL rewritten to the IP form after a Host-header rejection, or ''
+        when no failover applies. Switches the analyzer to the IP for the rest
+        of the run."""
+        if self._host_is_ip or self._keep_host:
+            return ""
+        if not self._ip_host_variant():
+            return ""
+        # Rewrite the URL itself so a path prefix shorter than self.host
+        # (e.g. the /v1 base) is preserved.
+        new_url = _rewrite_host_to_ip(url)
+        if not new_url or new_url == url:
+            return ""
+        self._switch_host(self._ip_host_variant(), "host")
+        return new_url
 
     def _detect_ollama(self, host):
         """Detect if the server is Ollama by querying /api/version.
@@ -745,15 +827,9 @@ class LlmAnalyzer:
         """Discover Ollama model via /api/tags.
         Picks the first model that supports tool calling."""
         try:
-            req = urllib.request.Request(
-                f"{self.host}/api/tags",
-                headers={"Content-Type": "application/json"}
-            )
-            with self._opener.open(req, timeout=10) as resp:
-                raw = resp.read().decode()
+            data = self._get_json(f"{self.host}/api/tags", timeout=10)
             if self.debug:
-                print(f"[DEBUG] /api/tags response: {raw[:500]}", flush=True)
-            data = json.loads(raw)
+                print(f"[DEBUG] /api/tags response: {json.dumps(data)[:500]}", flush=True)
             models = data.get("models") or []
             if models and isinstance(models, list):
                 # Prefer models with "tools" capability
@@ -897,21 +973,34 @@ class LlmAnalyzer:
             pass
         return None
 
+    def _get_json(self, url, timeout=10):
+        """GET *url* and decode the JSON body. A 403 complaining about the
+        Host header switches to the IP form of the host once and retries."""
+        def _open(target):
+            req = urllib.request.Request(
+                target, headers={"Content-Type": "application/json"})
+            with self._opener.open(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode())
+
+        try:
+            return _open(url)
+        except urllib.error.HTTPError as e:
+            body = e.read().decode('utf-8', errors='replace')[:2000] if e.fp else ''
+            error = RuntimeError(f"HTTP Error {e.code}: {e.reason} — {body}")
+            new_url = self._failover_url(url) if _is_host_header_rejection(error) else ""
+            if not new_url:
+                raise
+            return _open(new_url)
+
     def _discover_openai_model(self):
         """Query /v1/models to get the actual model name and context size.
         Handles both OpenAI standard format ({"data": [{"id": ...}]})
         and llama.cpp format ({"models": [{"name": ...}]}).
         Also extracts n_ctx from llama.cpp meta field."""
         try:
-            req = urllib.request.Request(
-                f"{self._base_host}/v1/models",
-                headers={"Content-Type": "application/json"}
-            )
-            with self._opener.open(req, timeout=10) as resp:
-                raw = resp.read().decode()
+            data = self._get_json(f"{self._base_host}/v1/models", timeout=10)
             if self.debug:
-                print(f"[DEBUG] /v1/models response: {raw[:500]}", flush=True)
-            data = json.loads(raw)
+                print(f"[DEBUG] /v1/models response: {json.dumps(data)[:500]}", flush=True)
             # OpenAI standard: {"data": [{"id": "model-name", ...}]}
             # llama.cpp: {"models": [{"name": "model-name", ...}], "data": [{"id": ..., "meta": {"n_ctx": ...}}]}
             models = data.get("data") or data.get("models") or []
@@ -1218,6 +1307,12 @@ class LlmAnalyzer:
             try:
                 return self._request_once(url, payload)
             except RuntimeError as e:
+                if _is_host_header_rejection(e):
+                    # The server rejects a Host header that is a name: retry
+                    # once through the resolved IP, then stay on it.
+                    _new_url = self._failover_url(url)
+                    if _new_url:
+                        return self._request_once(_new_url, payload)
                 if not _is_repeat_limit_error(e) or attempt == _REPEAT_LIMIT_RETRIES:
                     raise
                 payload = self._less_repetitive(payload, attempt)

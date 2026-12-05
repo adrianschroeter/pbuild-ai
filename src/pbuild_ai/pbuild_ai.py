@@ -20,6 +20,7 @@ import json
 import urllib.request
 import re
 import argparse
+import atexit
 import threading
 import time
 import shutil
@@ -197,7 +198,9 @@ def _public_api_401_base(manager) -> str:
     401 can still succeed on the /public interface of a server with
     anonymous access on. Without credentials the base was already switched
     at startup, so a retry there never applies. Private or non-existent
-    projects fail on /public the same way; the caller aborts then."""
+    projects fail on /public the same way; the caller aborts then. The
+    caller performs this retry at most once per run (a successful switch
+    keeps ``manager.obs_url`` on /public)."""
     base = manager.obs_url or (manager.osc_apiurl
                                if getattr(manager, "osc_mode", False) else "")
     base = str(base).rstrip("/")
@@ -389,30 +392,55 @@ _MAX_EMBED_LOG_CHARS = 60000
 # Copy of a --from-log file staged inside the workspace so the AI can reach the
 # full log with read_file/grep. Dot-prefixed with a .log suffix: the change
 # diff filters .log files and project-mode migration leaves dot-files alone.
+# Only created for logs too big to embed and deleted when the run ends (the
+# log may contain credentials); kill -9 leaves it behind.
 _STAGED_LOG_NAME = ".pai.from-log.log"
+_staged_log_paths = set()
+
+
+def _cleanup_staged_logs():
+    """Remove the temporary workspace copies staged for --from-log."""
+    for path in list(_staged_log_paths):
+        try:
+            Path(path).unlink()
+        except OSError:
+            pass
+        _staged_log_paths.discard(path)
+
+
+def _stage_log_copy(workspace_dir, log):
+    """Write the full log into the workspace for the AI's file tools and
+    return its name, or None when staging failed."""
+    dest = Path(workspace_dir) / _STAGED_LOG_NAME
+    try:
+        dest.write_text(log, encoding="utf-8", errors="replace")
+    except OSError as exc:
+        print(f"[DIAG] Could not stage a copy of the full log ({exc}); "
+              "it will not be searchable with the file tools.")
+        return None
+    if dest not in _staged_log_paths:
+        _staged_log_paths.add(dest)
+        atexit.register(_cleanup_staged_logs)
+    return _STAGED_LOG_NAME
 
 
 def _prepare_external_log_context(log, workspace_dir=None, max_chars=_MAX_EMBED_LOG_CHARS):
     """Make an externally provided build log (--from-log) prompt-safe.
 
     OBS build logs can be many megabytes; embedding one whole makes the API
-    reject the request ("prompt exceeds the ... context"). Always stage a
-    copy of the full log in the workspace so the AI can search it with grep
-    and read any part with read_file (offset/limit). A log larger than
-    max_chars is reduced to an excerpt: the pointer to the staged full copy
-    first (so it survives the fix round's error_context[:6000] trim), then
-    the extracted error lines plus the log head and tail.
+    reject the request ("prompt exceeds the ... context"). A log larger than
+    max_chars is reduced to an excerpt and the full log is staged in the
+    workspace (removed again when the run ends) so the AI can search it with
+    grep and read any part with read_file (offset/limit): the pointer to the
+    staged copy comes first (so it survives the fix round's
+    error_context[:6000] trim), followed by the extracted error lines plus
+    the log head and tail. A log small enough to embed is returned verbatim
+    and not staged.
     Returns (context_text, staged_file_name_or_None)."""
     workspace_dir = Path(workspace_dir or WORKSPACE_DIR)
-    staged = None
-    try:
-        (workspace_dir / _STAGED_LOG_NAME).write_text(log, encoding="utf-8", errors="replace")
-        staged = _STAGED_LOG_NAME
-    except OSError as exc:
-        print(f"[DIAG] Could not stage a copy of the full log ({exc}); "
-              "it will not be searchable with the file tools.")
     if len(log) <= max_chars:
-        return log, staged
+        return log, None
+    staged = _stage_log_copy(workspace_dir, log)
     if staged:
         pointer = (f"--- FULL LOG --- The failure log ({len(log)} bytes) was truncated to this "
                    f"excerpt for the prompt. The complete log is the workspace file {staged}: "
@@ -1299,11 +1327,15 @@ def _run_build_guard(spec, manager, ai, full_context, error_prompt, ctx, program
                 if _fatal_reason and not manager.get_build_log(package_name=spec.stem)[0]:
                     # Credentials in oscrc keep the authenticated API base,
                     # but pbuild downloads anonymously anyway — give the
-                    # server's /public interface one try before aborting.
-                    _public_base = _public_api_401_base(manager)
+                    # server's /public interface one try per run before
+                    # aborting. Once the switch succeeded, later packages
+                    # build through it directly, so this never repeats.
+                    _public_base = ("" if getattr(manager, "_public_api_retry_done", False)
+                                    else _public_api_401_base(manager))
                     if not _public_base:
                         _abort_fatal_pbuild_error(_fatal_reason, ai=ai, manager=manager,
                                                   program_start=program_start)
+                    setattr(manager, "_public_api_retry_done", True)
                     print(f"[RETRY] 401 on the authenticated base — retrying once via "
                           f"the anonymous interface {_public_base}.")
                     manager.obs_url = _public_base
@@ -2007,8 +2039,8 @@ if __name__ == "__main__":
     _interactive_group = parser.add_mutually_exclusive_group()
     _interactive_group.add_argument("-i", "--interactive", action="store_true", default=None, help="Ask the user to select which changes to apply when AI proposes multiple tool calls, and for permission to run tool scripts (default when stdin and stdout are a terminal)")
     _interactive_group.add_argument("--non-interactive", action="store_true", help="Never ask the user anything, even when running in a terminal")
-    parser.add_argument("--ai-server", default=None, help="AI server URL, OpenAI-compatible (overrides AI_HOST env var; legacy OLLAMA_HOST is also honored, default http://localhost:11434)")
-    parser.add_argument("--model", "--ai-model", default=None, help="AI model name (overrides AI_MODEL env var; legacy OLLAMA_MODEL is also honored, default gemma4)")
+    parser.add_argument("--ai-server", default=None, help="AI server URL, OpenAI-compatible (overrides AI_HOST env var; legacy OLLAMA_HOST is also honored, default http://localhost:11434). The name stays primary; only when the server rejects a Host header that is a name is it replaced by the resolved IP (ipv4 first). AI_KEEP_HOST=1 disables that fallback")
+    parser.add_argument("--model", "--ai-model", default=None, help="AI model name (overrides AI_MODEL env var; legacy OLLAMA_MODEL is also honored). The default 'default' auto-discovers the model the server offers")
     parser.add_argument("--ai-timeout", type=int, default=None, help="Timeout in seconds for AI API requests (default: 900, overrides AI_TIMEOUT env var; legacy OLLAMA_TIMEOUT is also honored)")
     parser.add_argument("--ai-option", action="append", default=[], help="Pass a model parameter to AI (repeatable, e.g. --ai-option temperature=0.1 --ai-option num_ctx=8192). Thinking-capable models (e.g. qwen3.6) auto-default to thinking=true for tool-calling rounds so they emit tool calls; an explicit value here overrides that default. By default trust_tools=true is set so Ollama models that advertise only 'completion' (e.g. qwen3.8:27b-q4) can still receive tool-calling rounds; --ai-option trust_tools=false restores the strict advertised-capability gate. force_tools=true (default) requires a tool call in tool-calling rounds (finish tool, tool_choice=required, schema-constrained retry); force_tools=false falls back to a text nudge.")
     parser.add_argument("--show-thinking", action="store_true", help="Stream the AI's thinking live to the terminal while the response is generated, instead of waiting on a spinner. Works with thinking-capable models (e.g. qwen3.6); with other models the plain response is streamed as it is generated.")
@@ -2017,8 +2049,10 @@ if __name__ == "__main__":
     parser.add_argument("--changelog", action="store_true", help="Prepend a changelog entry for the current version, then exit")
     parser.add_argument("--skills-dir", action="append", default=[], help="Extra directory to load skill .py files from (repeatable). Combined with the built-in skills dir and ~/.config/pbuild-ai/skills/ if it exists.")
     clean_group = parser.add_mutually_exclusive_group()
-    clean_group.add_argument("--clean", action="store_true", default=False, help="Clean build artifacts before building")
-    clean_group.add_argument("--no-clean", action="store_true", default=True, help="Do not clean build artifacts (default)")
+    clean_group.add_argument("--clean", dest="do_clean", action="store_true",
+                             default=False, help="Clean build artifacts before building")
+    clean_group.add_argument("--no-clean", dest="do_clean", action="store_false",
+                             help="Do not clean build artifacts (default)")
     _argv, _subcommand = _apply_subcommand(sys.argv[1:])
     args = parser.parse_args(_argv)
     if args.workspace_dir is None:
@@ -2078,7 +2112,7 @@ if __name__ == "__main__":
         package_filter=args.package_name,
         fix_mode=args.fix or args.update,
         show_buildlog=args.show_buildlog,
-        do_clean=args.clean,
+        do_clean=args.do_clean,
         vm_type=args.vm_type,
         vm_memory=args.vm_memory,
         preset=args.preset,

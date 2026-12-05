@@ -29,6 +29,39 @@ Since the tool could run indefinitely, it is recommended to use AI
 servers with a fixed-cost plan — ideally a local instance on your own
 hardware.
 
+## Requirements
+
+* Python 3.10 or newer.
+* PyYAML (`python3-PyYAML`); `manifest.py` imports it unconditionally at
+  startup, so it is needed even without project mode.
+* `pbuild` from the [obs-build](https://github.com/openSUSE/obs-build)
+  package — it performs the actual builds.
+* `osc` is optional: the project, repository and API URL are read from an
+  osc checkout's `.osc/` directory when present.
+* `git` is optional: it is only used for reviewing local changes.
+
+From a git checkout the wrapper script runs the tool without installing:
+
+```bash
+./pbuild-ai --fix bc
+```
+
+## Command form
+
+The main command may also be given as the first word instead of a flag:
+`pbuild-ai analyze|fix|update|changelog|generate|create|modify`. For
+`generate`, `create` and `modify` the prompt is taken from `--prompt` or
+from the next positional argument:
+
+```bash
+pbuild-ai fix bc
+pbuild-ai update bc
+pbuild-ai generate --prompt "package hello from https://example.org/hello-1.0.tar.gz" hello
+```
+
+The command word is only recognized when no directory of that name
+exists, so a workspace called `fix` keeps working.
+
 ## AI Models
 
 ### Known to work
@@ -263,10 +296,24 @@ such a build only counts as successful when it actually reached the build
 phase — pbuild exiting 0 with an empty result directory is reported as a
 failure. Requires `--fix`; cannot be combined with `--update` or
 `--update-only`. Oversized logs are not embedded into the AI prompt whole
-(that would exceed the model's context window): the AI initially gets the
-extracted error lines plus the head and tail of the log, while the full
-log is staged in the workspace as `.pai.from-log.log` so the AI can keep
-searching it with `grep` and read any part with `read_file`.
+(that would exceed the model's context window): the AI gets the extracted
+error lines plus the head and tail, and the full log is staged in the
+workspace as `.pai.from-log.log` so it can keep searching it with `grep`
+and read any part with `read_file`. Staging only happens when the log is
+too large to embed; the copy is a temporary file that is deleted when the
+run ends (it may contain credentials from the log — if the run is killed,
+remove it yourself). Small logs are embedded verbatim and not staged.
+
+### `--try-build-first`
+
+Skips the initial AI spec analysis and builds first; the AI is only
+invoked when the build fails. Useful for packages that normally build and
+to save AI requests.
+
+### `--fresh`
+
+Discards the saved `.pai.context` file and starts without previous
+conversation context.
 
 ### `--fix --prompt PROMPT`
 
@@ -301,11 +348,27 @@ Sets the AI server URL. Overrides the `AI_HOST` environment
 variable (the legacy `OLLAMA_HOST` is also honored as a fallback).
 Defaults to `http://localhost:11434`.
 
-### `--model NAME`
+For a plain-`http` URL the configured name stays the primary address, so
+name-based vhosts and reverse proxies keep working. Only when the server
+rejects the `Host` header because it is a name (llama.cpp-style DNS
+rebinding protection answers `403 disallowed Host header`) is the name
+resolved and replaced by its IPv4 address (IPv6 only when no A record
+exists), for the rest of the run. IP literals, `localhost`, names that do
+not resolve and `https` URLs (an IP would break certificate verification)
+are never rewritten. Set `AI_KEEP_HOST=1` to disable the fallback.
+
+### `--model NAME`, `--ai-model NAME`
 
 Sets the AI model name. Overrides the `AI_MODEL` environment
 variable (the legacy `OLLAMA_MODEL` is also honored as a fallback).
-Defaults to `gemma4`.
+The default `default` auto-discovers the model the server offers; an
+explicit name is used as given.
+
+### `--ai-timeout SECONDS`
+
+Timeout for AI API requests in seconds (default: 900). Overrides the
+`AI_TIMEOUT` environment variable; the legacy `OLLAMA_TIMEOUT` is also
+honored as a fallback.
 
 ### `--ai-option KEY=VALUE`
 
@@ -405,4 +468,74 @@ The budget is 200 rounds; change it with `--max-generate-rounds`
 Same as `--generate`, but also runs a test build and automatically fixes
 any build failures via the AI fix loop (equivalent to
 `--generate PROMPT --fix`).
+
+### `--show-buildlog`, `-L`
+
+Show the pbuild build log output on the console while building. Without
+it only the tail of pbuild's output is captured for the AI.
+
+### `--build-log FILE`
+
+Write the full pbuild build log (stdout and stderr, unfiltered) to this
+file on both success and failure, overwriting previous content. The saved
+log can be fed back with `--fix --from-log FILE`.
+
+### `--root ROOT`
+
+Root directory for pbuild, passed through as `--root`; pbuild keeps its
+build roots and chroot/VM images below it.
+
+### `--vm-type TYPE` / `--vm-memory MEMORY`
+
+Select the build isolation backend (`kvm`, `qemu`, …) and its memory in
+MB, both passed through to pbuild.
+
+### `--shell-after-build`
+
+Open a shell in the build environment when the build fails, for manual
+debugging.
+
+### `--clean` / `--no-clean`
+
+Clean build artifacts before building, or keep the existing build root
+and speed up rebuilds (the default). pbuild-ai nevertheless falls back to
+a clean build on its own when the build did not reach the build phase or
+pbuild reports an incomplete setup.
+
+### `--max-fix-attempts N`
+
+Maximum fix retry attempts per package (default: 10; 0 = unlimited).
+Each attempt is followed by a verification build.
+
+### `--max-ai-rounds N`
+
+Maximum AI tool-call rounds per fix attempt (default: 30; 0 = unlimited).
+This controls how many times the AI may call tools within one fix cycle
+before the attempt is given up.
+
+### `--auto-deps [DEPTH]`
+
+Automatically create missing dependency packages inside the project when
+the build fails with `unresolvable` / `nothing provides`. The optional
+depth (a bare `--auto-deps` uses 10; `--auto-deps=0` means unlimited)
+limits how deeply dependencies of newly created packages are followed.
+Without the flag auto-deps is off. In interactive mode `--auto-deps=0`
+asks whether to create each missing package (free text is taken as
+instructions for creating it); an explicit depth creates them without
+asking.
+
+### `--skills-dir DIR`
+
+Load additional skill `.py` files from `DIR` (repeatable). The built-in
+skills directory is always loaded, plus `~/.config/pbuild-ai/skills/`
+when it exists.
+
+### `--debug`, `-D`
+
+Print the raw JSON requests and responses of the AI API, including
+timings.
+
+### `--version`
+
+Print the program version and exit.
 

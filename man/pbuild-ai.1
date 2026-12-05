@@ -53,6 +53,9 @@ Path to the working directory containing the package sources.
 .B package_name
 Package name to focus on (only in project mode when a \fI_manifest\fR file is present).
 .TP
+.B \-\-version
+Print the program version and exit.
+.TP
 .B \-\-fix, \-f
 Apply suggested changes and run a test build to verify the fix.
 Repeats up to \fI\-\-max-fix-attempts\fR times per package.
@@ -72,6 +75,12 @@ embedded into the AI prompt whole: the AI gets the error lines plus the
 head and tail, and the complete log is staged in the workspace as
 \fI\&.pai.from\-log.log\fR so it stays searchable with \fIgrep\fR and
 readable with \fIread_file\fR.
+The complete log is staged in the workspace as
+\fI\&.pai.from\-log.log\fR so it stays searchable with \fIgrep\fR and
+readable with \fIread_file\fR. Staging only happens for a log too large to
+embed; the copy is a temporary file deleted when the run ends (it may hold
+credentials from the log, so remove it yourself if the run is killed).
+Small logs are embedded verbatim and not staged.
 .TP
 .B \-\-analyze, \-a
 Analyze spec files and exit. No build is performed. This is the default
@@ -142,6 +151,14 @@ before the next rebuild.
 Without this flag, the AI can still request the tool for a single fix
 attempt by marking its analysis with \fB[DEEP_ANALYZE]\fR.
 .TP
+.B \-\-try\-build\-first
+Skip the initial AI spec analysis: build first and only invoke the AI
+when the build fails.
+.TP
+.B \-\-fresh
+Discard the saved \fI.pai.context\fR and start without previous
+conversation context.
+.TP
 .B \-\-prompt HINT, \-p HINT
 Additional hint to include in all analysis prompts sent to AI.
 Used alongside \fB\-\-fix\fR or \fB\-\-modify\fR.
@@ -196,11 +213,16 @@ and the fix loop; the whole-project build ignores the flavor.
 .B \-\-allow\-tool\-scripts
 Allow execution of scripts from \fItool-scripts/\fR in the workspace.
 .TP
+.BI \-\-skills\-dir " DIR"
+Load additional skill \fI.py\fR files from \fIDIR\fR (repeatable).
+The built\-in skills directory is always loaded, plus
+\fI~/.config/pbuild\-ai/skills/\fR when it exists.
+.TP
 .B \-\-max\-fix\-attempts N
 Max fix retry attempts per package (default: 10, 0 = unlimited).
 .TP
 .B \-\-max\-ai\-rounds N
-Max AI tool-call rounds per fix attempt (default: 15, 0 = unlimited).
+Max AI tool-call rounds per fix attempt (default: 30, 0 = unlimited).
 This controls how many times the AI can call tools (read, edit, write)
 within a single fix cycle before moving on.
 .TP
@@ -210,6 +232,15 @@ Max AI tool-call rounds for \fB\-\-generate\fR and \fB\-\-create\fR
 .B [WORKSPACE STATUS]
 message tells the AI to stop researching and to write the spec file with
 what it already knows.
+.TP
+.BI \-\-auto\-deps " [DEPTH]"
+Automatically create missing dependency packages in the project when the
+build fails with \fBunresolvable\fR or \fBnothing provides\fR. A bare
+\fB\-\-auto\-deps\fR uses depth 10, \fB0\fR means unlimited (the depth
+limits how deeply dependencies of newly created packages are followed).
+Disabled by default. In interactive mode \fB\-\-auto\-deps=0\fR asks
+whether to create each missing package (free text is taken as
+instructions); an explicit depth creates them without asking.
 .TP
 .B \-\-clean
 Clean build artifacts before building.
@@ -235,10 +266,24 @@ request/response timings.
 .B \-\-ai\-server URL
 OpenAI-compatible server URL. Overrides the \fBAI_HOST\fR environment variable.
 Defaults to \fBhttp://localhost:11434\fR.
+For a plain-\fBhttp\fR URL the configured name stays the primary address,
+so name-based vhosts and reverse proxies keep working. Only when the
+server rejects the \fBHost\fR header because it is a name (llama.cpp-style
+DNS rebinding protection answers 403) is the name resolved and replaced by
+its IPv4 address (IPv6 only without an A record) for the rest of the run.
+IP literals, \fBlocalhost\fR, names that do not resolve and \fBhttps\fR
+URLs (an IP would break certificate verification) are never rewritten.
+Set \fBAI_KEEP_HOST=1\fR to disable the fallback.
 .TP
-.B \-\-model NAME
+.B \-\-model NAME, \-\-ai\-model NAME
 AI model name. Overrides the \fBAI_MODEL\fR environment variable.
-Default: \fBdefault\fR (server-defined fallback).
+The default \fBdefault\fR auto-discovers the model the server offers; an
+explicit name is used as given.
+.TP
+.BI \-\-ai\-timeout " SECONDS"
+Timeout for AI API requests in seconds (default: 900). Overrides the
+\fBAI_TIMEOUT\fR environment variable; the legacy \fBOLLAMA_TIMEOUT\fR
+is honored as a fallback.
 .TP
 .B \-\-ai\-option KEY=VALUE
 Pass a model parameter to AI (repeatable). Common keys:
@@ -278,12 +323,17 @@ The legacy \fBOLLAMA_HOST\fR is honored as a fallback.
 .TP
 .B AI_MODEL
 AI model name. Overridden by \fB\-\-model\fR.
-Default: \fBdefault\fR (server-defined fallback).
+The default \fBdefault\fR auto-discovers the model the server offers.
 The legacy \fBOLLAMA_MODEL\fR is honored as a fallback.
 .TP
 .B AI_TIMEOUT
 Timeout in seconds for AI API requests. Default: \fB900\fR.
 The legacy \fBOLLAMA_TIMEOUT\fR is honored as a fallback.
+.TP
+.B AI_KEEP_HOST
+Set to \fB1\fR, \fBtrue\fR, or \fByes\fR to never replace the AI server's
+host name with its resolved IP address. By default the name is only
+replaced when the server rejects a \fBHost\fR header that is a name.
 .TP
 .B NO_SPINNER
 Set to \fB1\fR, \fBtrue\fR, or \fByes\fR to disable the activity spinner
@@ -333,7 +383,10 @@ Modify sources with a prompt and test-build:
 pbuild\-ai \-\-modify "switch to systemd service" \-\-fix bc
 .TP
 Build all packages in a project:
-pbuild\-ai \-\-all .
+pbuild\-ai \-\-fix .
+.TP
+Build a single package inside a project:
+pbuild\-ai \-\-fix bc
 .TP
 Build with a custom AI model:
 pbuild\-ai \-\-model llama3 bc
@@ -398,6 +451,6 @@ workspace.
 .IP \(bu 4
 Copyright headers in spec files are preserved automatically.
 .SH BUGS
-Report bugs at https://github.com/anomalyco/opencode/issues
+Report bugs at https://github.com/adrianschroeter/pbuild-ai/issues
 .SH SEE ALSO
 .BR pbuild (1)

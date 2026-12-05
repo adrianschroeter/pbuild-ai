@@ -17,8 +17,9 @@ import tempfile
 import textwrap
 import types
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 SRC_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 
@@ -305,6 +306,73 @@ class TestPublicApiRetryBeforeAbort(unittest.TestCase):
         self.assertIn("[FATAL] pbuild failed before the build phase started", out)
         self.assertIn("failed the same way — the project is private", out)
         self.assertIn("never reveals private content", out)
+
+
+class TestPublicApiRetryOncePerRun(unittest.TestCase):
+    """The 401 → <apiurl>/public switch is tried once per run, not once per
+    failing package: the first package adopts /public (and keeps it on the
+    manager), later packages neither probe nor retry again."""
+
+    def setUp(self):
+        _yaml = types.ModuleType('yaml')
+        _yaml.YAMLError = Exception
+        sys.modules.setdefault('yaml', _yaml)
+        if SRC_DIR not in sys.path:
+            sys.path.insert(0, SRC_DIR)
+        import pbuild_ai.pbuild_ai as pai
+        from pbuild_ai.context import PbuildContext
+
+        self.pai = pai
+        self.tmpdir = tempfile.mkdtemp(prefix="pai_retry_once_")
+        self.spec_a = Path(self.tmpdir) / "a.spec"
+        self.spec_b = Path(self.tmpdir) / "b.spec"
+        for spec in (self.spec_a, self.spec_b):
+            with open(spec, "w") as fh:
+                fh.write("Name: x\nVersion: 1.0\n\n%description\nx\n")
+        self.ctx = PbuildContext(
+            workspace_dir=self.tmpdir,
+            fix_mode=True,
+            update_version=None,
+            package_filter=None,
+            project_mode=False,
+            preset=None,
+            show_buildlog=False,
+            allow_tool_scripts=False,
+            deep_analyze=False,
+            fix_attempts=1,
+            debug=False,
+            interactive=False,
+        )
+        self.manager = MagicMock()
+        self.manager.obs_url = API
+        self.manager.osc_mode = False
+        # MagicMock invents truthy attributes; the guard reads this one.
+        self.manager._public_api_retry_done = False
+        self.manager.get_build_log.return_value = (None, "No build log found")
+        self.manager.build_phase_reached.return_value = False
+        # package a: 401, then success through /public; package b: 401 again
+        self.manager.run_orphan_build.side_effect = [
+            (False, _401_OUTPUT), (True, ""), (False, _401_OUTPUT),
+        ]
+        self.ai = MagicMock()
+        self.ai.model = "test-model"
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_only_one_retry_for_the_whole_run(self):
+        with patch.object(self.pai, "_public_api_401_base",
+                          return_value=API + "/public") as retry_base, \
+                patch.object(self.pai, "_abort_fatal_pbuild_error",
+                             side_effect=SystemExit(1)):
+            self.pai._run_build_guard(self.spec_a, self.manager, self.ai, "ctx",
+                                      "err", self.ctx, 0.0, MagicMock())
+            with self.assertRaises(SystemExit):
+                self.pai._run_build_guard(self.spec_b, self.manager, self.ai, "ctx",
+                                          "err", self.ctx, 0.0, MagicMock())
+        self.assertEqual(retry_base.call_count, 1)
+        self.assertTrue(getattr(self.manager, "_public_api_retry_done", False))
 
 
 if __name__ == "__main__":

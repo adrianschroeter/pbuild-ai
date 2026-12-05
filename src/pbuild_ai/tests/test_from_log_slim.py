@@ -41,12 +41,23 @@ class TestPrepareExternalLogContext(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.ws, ignore_errors=True)
 
-    def test_small_log_returned_verbatim_and_staged(self):
+    def test_small_log_returned_verbatim_and_not_staged(self):
         log = "small failure: error: nope\n"
         ctx, staged = pai._prepare_external_log_context(log, workspace_dir=self.ws)
         self.assertEqual(ctx, log)
+        self.assertIsNone(staged)
+        self.assertFalse((self.ws / pai._STAGED_LOG_NAME).exists())
+
+    def test_staged_copy_is_removed_at_exit(self):
+        log = _big_log()
+        ctx, staged = pai._prepare_external_log_context(log, workspace_dir=self.ws,
+                                                        max_chars=20000)
         self.assertEqual(staged, pai._STAGED_LOG_NAME)
-        self.assertEqual((self.ws / staged).read_text(encoding="utf-8"), log)
+        self.assertTrue((self.ws / staged).is_file())
+        # atexit runs _cleanup_staged_logs(): the copy may hold credentials
+        # from the log and must not stay in the workspace.
+        pai._cleanup_staged_logs()
+        self.assertFalse((self.ws / staged).exists())
 
     def test_large_log_is_excerpted(self):
         log = _big_log()
