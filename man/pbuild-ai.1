@@ -279,6 +279,8 @@ Set \fBAI_KEEP_HOST=1\fR to disable the fallback.
 AI model name. Overrides the \fBAI_MODEL\fR environment variable.
 The default \fBdefault\fR auto-discovers the model the server offers; an
 explicit name is used as given.
+The legacy \fBOLLAMA_MODEL\fR is honored as a fallback only when no
+new-style server is configured via \fB\-\-ai\-server\fR or \fBAI_HOST\fR.
 .TP
 .BI \-\-ai\-timeout " SECONDS"
 Timeout for AI API requests in seconds (default: 900). Overrides the
@@ -324,7 +326,10 @@ The legacy \fBOLLAMA_HOST\fR is honored as a fallback.
 .B AI_MODEL
 AI model name. Overridden by \fB\-\-model\fR.
 The default \fBdefault\fR auto-discovers the model the server offers.
-The legacy \fBOLLAMA_MODEL\fR is honored as a fallback.
+The legacy \fBOLLAMA_MODEL\fR is honored as a fallback, but only when
+no new-style server is configured via \fB\-\-ai\-server\fR or
+\fBAI_HOST\fR: with one set, a stale \fBOLLAMA_MODEL\fR is ignored and
+the model is auto-discovered from that server.
 .TP
 .B AI_TIMEOUT
 Timeout in seconds for AI API requests. Default: \fB900\fR.

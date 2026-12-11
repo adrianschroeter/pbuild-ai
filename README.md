@@ -360,7 +360,10 @@ are never rewritten. Set `AI_KEEP_HOST=1` to disable the fallback.
 ### `--model NAME`, `--ai-model NAME`
 
 Sets the AI model name. Overrides the `AI_MODEL` environment
-variable (the legacy `OLLAMA_MODEL` is also honored as a fallback).
+variable (the legacy `OLLAMA_MODEL` is also honored as a fallback,
+but only when no new-style server is configured via `--ai-server` or
+`AI_HOST` — with one set, a stale `OLLAMA_MODEL` is ignored and the
+model is auto-discovered from that server).
 The default `default` auto-discovers the model the server offers; an
 explicit name is used as given.
 

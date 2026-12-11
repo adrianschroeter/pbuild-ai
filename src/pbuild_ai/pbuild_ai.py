@@ -1639,6 +1639,24 @@ def _resolve_interactive(args, isatty=None):
         return False
 
 
+def _resolve_ai_model(ai_model_arg=None, ai_server=None, env=None):
+    """Pick the model name: --model, then AI_MODEL, then legacy OLLAMA_MODEL,
+    else 'default' so the server auto-discovers the model it serves.
+
+    A configured new-style server (--ai-server or AI_HOST) means the legacy
+    OLLAMA_MODEL is not assumed to belong to it: a stale Ollama name would be
+    rejected by that server (404 model_not_found), so auto-discovery wins."""
+    if env is None:
+        env = os.environ
+    if ai_model_arg:
+        return ai_model_arg
+    if env.get("AI_MODEL"):
+        return env["AI_MODEL"]
+    if ai_server or env.get("AI_HOST"):
+        return "default"
+    return env.get("OLLAMA_MODEL") or "default"
+
+
 def _pending_update(spec_text, committed_text, requested_version):
     """Detect a version update that was started but not committed yet.
 
@@ -2040,7 +2058,7 @@ if __name__ == "__main__":
     _interactive_group.add_argument("-i", "--interactive", action="store_true", default=None, help="Ask the user to select which changes to apply when AI proposes multiple tool calls, and for permission to run tool scripts (default when stdin and stdout are a terminal)")
     _interactive_group.add_argument("--non-interactive", action="store_true", help="Never ask the user anything, even when running in a terminal")
     parser.add_argument("--ai-server", default=None, help="AI server URL, OpenAI-compatible (overrides AI_HOST env var; legacy OLLAMA_HOST is also honored, default http://localhost:11434). The name stays primary; only when the server rejects a Host header that is a name is it replaced by the resolved IP (ipv4 first). AI_KEEP_HOST=1 disables that fallback")
-    parser.add_argument("--model", "--ai-model", default=None, help="AI model name (overrides AI_MODEL env var; legacy OLLAMA_MODEL is also honored). The default 'default' auto-discovers the model the server offers")
+    parser.add_argument("--model", "--ai-model", default=None, help="AI model name (overrides AI_MODEL env var; legacy OLLAMA_MODEL is also honored when no new-style server is configured via --ai-server or AI_HOST — with one set, the model is auto-discovered from that server). The default 'default' auto-discovers the model the server offers")
     parser.add_argument("--ai-timeout", type=int, default=None, help="Timeout in seconds for AI API requests (default: 900, overrides AI_TIMEOUT env var; legacy OLLAMA_TIMEOUT is also honored)")
     parser.add_argument("--ai-option", action="append", default=[], help="Pass a model parameter to AI (repeatable, e.g. --ai-option temperature=0.1 --ai-option num_ctx=8192). Thinking-capable models (e.g. qwen3.6) auto-default to thinking=true for tool-calling rounds so they emit tool calls; an explicit value here overrides that default. By default trust_tools=true is set so Ollama models that advertise only 'completion' (e.g. qwen3.8:27b-q4) can still receive tool-calling rounds; --ai-option trust_tools=false restores the strict advertised-capability gate. force_tools=true (default) requires a tool call in tool-calling rounds (finish tool, tool_choice=required, schema-constrained retry); force_tools=false falls back to a text nudge.")
     parser.add_argument("--show-thinking", action="store_true", help="Stream the AI's thinking live to the terminal while the response is generated, instead of waiting on a spinner. Works with thinking-capable models (e.g. qwen3.6); with other models the plain response is streamed as it is generated.")
@@ -2218,7 +2236,7 @@ if __name__ == "__main__":
     if agent_skills_text:
         full_context = f"{full_context}\n\n{agent_skills_text}"
 
-    ai = LlmAnalyzer(host=AI_SERVER, model=AI_MODEL_ARG or os.environ.get("AI_MODEL", os.environ.get("OLLAMA_MODEL", "default")), debug=DEBUG, timeout=ctx.ai_timeout, options=ai_options, show_thinking=ctx.show_thinking, thinking_level=ctx.thinking_level)
+    ai = LlmAnalyzer(host=AI_SERVER, model=_resolve_ai_model(AI_MODEL_ARG, AI_SERVER), debug=DEBUG, timeout=ctx.ai_timeout, options=ai_options, show_thinking=ctx.show_thinking, thinking_level=ctx.thinking_level)
     ai.manager = manager
     ctx.ai = ai
     ctx.full_context = full_context
