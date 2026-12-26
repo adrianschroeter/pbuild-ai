@@ -21,6 +21,7 @@ import time
 import signal
 from pathlib import Path
 
+from pbuild_ai.diff_utils import show_diff
 from pbuild_ai.obs import public_api_base
 from pbuild_ai.spinner import Spinner, YELLOW
 
